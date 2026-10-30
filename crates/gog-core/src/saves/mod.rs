@@ -36,6 +36,11 @@ pub struct SyncState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocationState {
     pub last_sync: Option<DateTime<Utc>>,
+    /// Folder the snapshot was taken in. If the game now saves elsewhere (a
+    /// different Wine/Proton prefix), the snapshot doesn't describe that folder,
+    /// and using it would make every file look deleted locally.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
     pub files: BTreeMap<String, FileState>,
 }
 
@@ -214,7 +219,11 @@ pub async fn sync_game(
             .filter_map(|f| Some((f.name.strip_prefix(&prefix)?.to_owned(), f.clone())))
             .filter(|(rel, _)| !rel.is_empty())
             .collect();
-        let snap = state.locations.get(&loc.name).map(|s| &s.files);
+        let snap = state
+            .locations
+            .get(&loc.name)
+            .filter(|s| s.dir.as_ref().is_none_or(|d| *d == loc.path))
+            .map(|s| &s.files);
         let keys: BTreeSet<&String> = local
             .keys()
             .chain(remote.keys())
@@ -350,6 +359,10 @@ pub async fn sync_game(
     let now = Utc::now();
     for plan in plans {
         let loc_state = state.locations.entry(plan.name.clone()).or_default();
+        if loc_state.dir.as_ref().is_some_and(|d| *d != plan.dir) {
+            loc_state.files.clear();
+        }
+        loc_state.dir = Some(plan.dir.clone());
         for (rel, d) in plan.decisions {
             let key = (plan.name.clone(), rel.clone());
             let local = plan.local.get(&rel);

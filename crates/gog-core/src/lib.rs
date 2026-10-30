@@ -10,6 +10,7 @@ pub mod error;
 pub mod installed;
 pub mod launch;
 pub mod library;
+pub mod proton;
 pub mod saves;
 pub mod store;
 

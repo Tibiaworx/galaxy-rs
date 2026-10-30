@@ -2,22 +2,24 @@
 //!
 //! Many games start through a launcher that spawns the real game and quits, so
 //! like Galaxy we keep waiting while any process running from the install
-//! folder is alive.
+//! folder is alive. Under Proton, `waitforexitandrun` already waits for every
+//! process in the game's prefix.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::error::{Error, Result};
 use crate::installed::InstalledGame;
+use crate::proton::Resolved;
 
 const POLL: Duration = Duration::from_secs(2);
 
-/// Launch the game's primary task and block until it and its children exit.
-/// Call from a blocking thread (e.g. `tokio::task::spawn_blocking`).
-pub fn run_and_wait(game: &InstalledGame) -> Result<()> {
+/// Launch the game's primary task with `runner` (see
+/// [`crate::proton::resolve_for_game`]) and block until it and its children
+/// exit. Call from a blocking thread (e.g. `tokio::task::spawn_blocking`).
+pub fn run_and_wait(game: &InstalledGame, runner: &Resolved) -> Result<()> {
     let task = game.primary_task().ok_or(Error::NoPlayTask)?;
     let exe = join_rel(&game.path, &task.path);
     let work_dir = match &task.working_dir {
@@ -30,17 +32,10 @@ pub fn run_and_wait(game: &InstalledGame) -> Result<()> {
         .map(|a| a.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
 
-    let is_windows_exe = exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-    let mut cmd = if cfg!(windows) || !is_windows_exe {
-        Command::new(&exe)
-    } else {
-        // Linux: run Windows builds through Wine (uses $WINEPREFIX if set).
-        let mut c = Command::new("wine");
-        c.arg(&exe);
-        c
-    };
-    cmd.args(&args).current_dir(&work_dir);
-    cmd.spawn()?.wait()?;
+    if let Resolved::Proton { compat_data, .. } = runner {
+        std::fs::create_dir_all(compat_data)?;
+    }
+    runner.command(&exe, &args, &game.path).current_dir(&work_dir).spawn()?.wait()?;
 
     let mut sys = System::new();
     let install = normalize(&game.path);

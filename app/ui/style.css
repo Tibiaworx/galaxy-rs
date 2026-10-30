@@ -177,7 +177,17 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .row .sync.ok { color: #7fc98f; }
 .row .sync.warn { color: #e5b65d; }
 .row .sync.error { color: var(--danger); }
-.row .actions { display: flex; gap: 8px; flex-shrink: 0; }
+.row .actions { display: flex; gap: 8px; flex-shrink: 0; align-items: center; }
+.row select.runner {
+  background: var(--panel-hover);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+  max-width: 220px;
+}
+.row select.runner:disabled { opacity: .5; }
 
 /* Modal */
 .modal-backdrop {

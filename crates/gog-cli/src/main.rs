@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use gog_core::catalog::{self, CatalogQuery, Sort};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport, SyncStatus};
+use gog_core::proton::{self, Runner, RunnerSettings};
 use gog_core::{auth, installed, store, AuthClient, InstalledGame, Session};
 
 #[derive(Parser)]
@@ -48,6 +49,23 @@ enum Command {
     },
     /// Sync saves, play the game, then sync again (like Galaxy).
     Play { id: u64 },
+    /// List installed Proton versions.
+    Proton,
+    /// Show or set how a game (or, with `default`, every game) is run on Linux.
+    Runner {
+        /// Product id, or `default`.
+        target: String,
+        /// `auto`, `wine`, `native`, `proton` (newest) or `proton:<name>`;
+        /// `reset` makes a game follow the default again. Omit to show.
+        runner: Option<String>,
+    },
+    /// Run a program in a game's Wine/Proton prefix, e.g. `winecfg` or an installer.
+    PrefixRun {
+        id: u64,
+        program: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Browse or search the GOG store.
     Store {
         /// Search text (omit to browse).
@@ -121,6 +139,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Play { id } => play(id).await,
+        Command::Proton => list_protons().await,
+        Command::Runner { target, runner } => set_runner(&target, runner.as_deref()).await,
+        Command::PrefixRun { id, program, args } => {
+            let game = installed_game(id).await?;
+            let resolved = proton::resolve_for_game(&game).await?;
+            println!("Running {program} with {}...", resolved.describe());
+            tokio::task::spawn_blocking(move || proton::run_in_prefix(&resolved, &game, &program, &args)).await??;
+            Ok(())
+        }
         Command::Store { search, sort, page, json } => {
             let sort = match sort {
                 StoreSort::Trending => Sort::Trending,
@@ -191,7 +218,8 @@ async fn library(json: bool) -> Result<()> {
 async fn save_info(id: u64) -> Result<()> {
     let mut session = session().await?;
     let game = installed_game(id).await?;
-    let (client_id, config, locations) = saves::save_locations(&mut session, &game, &PathContext::native()).await?;
+    let ctx = proton::resolve_for_game(&game).await?.path_context();
+    let (client_id, config, locations) = saves::save_locations(&mut session, &game, &ctx).await?;
     println!("{} (client {client_id})", game.name);
     if !config.enabled {
         println!("Cloud saves are not supported for this game.");
@@ -214,7 +242,8 @@ async fn save_info(id: u64) -> Result<()> {
 }
 
 async fn sync(session: &mut Session, game: &InstalledGame, opts: SyncOptions) -> Result<SyncReport> {
-    let report = saves::sync_game(session, game, &PathContext::native(), opts).await?;
+    let ctx: PathContext = proton::resolve_for_game(game).await?.path_context();
+    let report = saves::sync_game(session, game, &ctx, opts).await?;
     print_report(&report);
     Ok(report)
 }
@@ -261,12 +290,90 @@ async fn play(id: u64) -> Result<()> {
         bail!("resolve the conflict with `galaxy-rs sync {id} --keep local|cloud` first");
     }
 
-    println!("Starting {}...", game.name);
+    let runner = proton::resolve_for_game(&game).await?;
+    println!("Starting {} ({})...", game.name, runner.describe());
     let g = game.clone();
-    tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&g)).await??;
+    tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&g, &runner)).await??;
 
     println!("Game exited. Syncing saves...");
     sync(&mut session, &game, SyncOptions::default()).await?;
+    Ok(())
+}
+
+async fn list_protons() -> Result<()> {
+    let protons = proton::find_protons();
+    if protons.is_empty() {
+        println!("No Proton found. Install one through Steam, or put GE-Proton in ~/.steam/root/compatibilitytools.d.");
+    }
+    for p in &protons {
+        let rt = match &p.runtime {
+            Some(rt) => format!(" (in {})", rt.file_name().unwrap_or_default().to_string_lossy()),
+            None => String::new(),
+        };
+        println!("  {:<28} {}{rt}\n  {:<28} {}", p.name, p.version, "", p.path.display());
+    }
+    let settings = RunnerSettings::load().await?;
+    println!("\nDefault runner: {}", runner_text(&settings.default));
+    Ok(())
+}
+
+fn runner_text(r: &Runner) -> String {
+    match r {
+        Runner::Auto => "auto (native, else newest Proton, else wine)".into(),
+        Runner::Proton { name } => format!("proton:{name}"),
+        Runner::Wine => "wine".into(),
+        Runner::Native => "native".into(),
+    }
+}
+
+fn parse_runner(s: &str) -> Result<Option<Runner>> {
+    Ok(Some(match s {
+        "reset" => return Ok(None),
+        "auto" => Runner::Auto,
+        "wine" => Runner::Wine,
+        "native" => Runner::Native,
+        "proton" => Runner::Proton {
+            name: proton::find_protons().into_iter().next().context("no Proton installed")?.name,
+        },
+        other => {
+            let name = other.strip_prefix("proton:").with_context(|| format!("unknown runner `{other}`"))?;
+            if !proton::find_protons().iter().any(|p| p.name == name) {
+                bail!("Proton `{name}` is not installed (see `galaxy-rs proton`)");
+            }
+            Runner::Proton { name: name.to_owned() }
+        }
+    }))
+}
+
+async fn set_runner(target: &str, runner: Option<&str>) -> Result<()> {
+    let mut settings = RunnerSettings::load().await?;
+    let id = match target {
+        "default" => None,
+        id => Some(id.parse::<u64>().with_context(|| format!("`{id}` is not a product id or `default`"))?),
+    };
+    if let Some(r) = runner {
+        let r = parse_runner(r)?;
+        match id {
+            Some(id) => settings.set_game(id, r),
+            None => settings.default = r.context("`reset` only applies to a game")?,
+        }
+        settings.save().await?;
+    }
+    match id {
+        None => println!("Default runner: {}", runner_text(&settings.default)),
+        Some(id) => {
+            let set = settings.games.get(&id).map(runner_text).unwrap_or_else(|| "default".into());
+            print!("Game {id} runner: {set}");
+            if let Some(game) = installed::find_installed(id).await? {
+                let resolved = proton::resolve_for_game(&game).await?;
+                print!(" -> {}", resolved.describe());
+                if let proton::Resolved::Proton { compat_data, .. } = &resolved {
+                    print!("\n  prefix: {}", compat_data.join("pfx").display());
+                }
+            }
+            println!();
+        }
+    }
     Ok(())
 }
 

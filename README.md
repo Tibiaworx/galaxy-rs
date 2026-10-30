@@ -18,9 +18,9 @@ equally well on **Linux** and Windows.
 | Store: browse, search, sort, prices in your currency, product pages | ✅ Working (buying opens GOG.com) |
 | Detect installed games (GOG Galaxy installs + added folders) | ✅ Working |
 | Cloud saves, synced before launch and after exit like Galaxy | ✅ Working |
-| Launch games (waits for launcher + child processes) | ✅ Windows; Linux via `wine` (basic) |
+| Launch games (waits for launcher + child processes) | ✅ Windows; Linux via Proton (or Wine) |
 | Download / install / update games (v2 depots) | 🚧 Next |
-| Proper Wine/Proton prefix management on Linux | 📋 Planned |
+| Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
 
 ## How it works
@@ -94,6 +94,31 @@ freely between galaxy-rs and the official client on other machines.
 Uploads and downloads run 8 at a time; a first sync of ~60 Witcher 3 saves takes about 20 s,
 and later syncs about 1 s.
 
+### Proton (Linux)
+
+Windows builds run through Proton, the same way Steam runs them:
+
+- **Finding Proton.** galaxy-rs looks in every Steam library's `steamapps/common`
+  (Proton 9.0, Proton Experimental, …) and in `compatibilitytools.d`
+  (`~/.steam/root/compatibilitytools.d`, `/usr/share/steam/compatibilitytools.d`, or
+  `$STEAM_EXTRA_COMPAT_TOOLS_PATHS`) for GE-Proton and other custom builds. Steam has to
+  be installed, but doesn't need to be running.
+- **Runtime.** If a Proton build asks for the Steam Linux Runtime (sniper) in its
+  `toolmanifest.vdf` and that runtime is installed, Proton runs inside it, as in Steam.
+- **Prefixes.** Each game gets its own prefix in `~/.local/share/galaxy-rs/prefixes/<id>`
+  (the Wine prefix is its `pfx` folder; the Windows user is `steamuser`). Cloud saves
+  are synced in that prefix.
+- **Choosing.** By default (*Auto*), native Linux builds run directly and Windows builds
+  use the newest Proton installed, falling back to system Wine. You can pick a Proton
+  version, system Wine or native per game (the dropdown on the **Installed** tab, or
+  `galaxy-rs runner`), and change the default for all games. Choices are saved in
+  `~/.config/galaxy-rs/runners.json`.
+- **Waiting.** Games run with Proton's `waitforexitandrun`, so **Play** only finishes, and
+  saves only sync, once everything in the game's prefix has exited.
+- **Moving saves.** If a game's save folder changes (say you switch it from Wine to
+  Proton), the next sync treats that folder as new: it downloads from the cloud and asks
+  about differences. It never treats the empty folder as deleted saves.
+
 Everything GOG-specific lives in `gog-core`, so the CLI and the desktop app share
 the same code. A future Linux-only front end could reuse it too.
 
@@ -120,6 +145,10 @@ galaxy-rs sync ID --keep local|cloud   # resolve a conflict
 galaxy-rs play ID          # sync, play, sync (like Galaxy)
 galaxy-rs store [SEARCH]   # browse the store (--sort trending|bestselling|new|discounted, --page N, --json)
 galaxy-rs product ID       # a store product page (--json)
+galaxy-rs proton           # installed Proton versions + the default runner
+galaxy-rs runner ID [auto|proton|proton:NAME|wine|native|reset]   # show / set a game's runner
+galaxy-rs runner default [auto|proton|proton:NAME|wine|native]    # show / set the default
+galaxy-rs prefix-run ID winecfg        # run a program in the game's prefix
 galaxy-rs logout
 ```
 
@@ -127,7 +156,10 @@ galaxy-rs logout
 
 Requirements: Rust (stable), Node.js 18+, and the
 [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS.
-On Linux that means `webkit2gtk-4.1`, `libayatana-appindicator3` and `librsvg2`.
+On Linux that means `webkit2gtk-4.1`, `libayatana-appindicator3` and `librsvg2`
+(Ubuntu/Debian: `sudo apt install libwebkit2gtk-4.1-dev build-essential libxdo-dev
+libssl-dev libayatana-appindicator3-dev librsvg2-dev`). To play Windows games you also
+need Steam with at least one Proton version installed (or Wine).
 
 ```sh
 cargo test --workspace            # unit tests
@@ -137,6 +169,7 @@ cd app
 npm install
 npm run dev                       # run the desktop app in dev mode
 npm run build                     # release installers in target/release/bundle/
+                                  # (Linux: .deb, .rpm and .AppImage)
 ```
 
 ## License

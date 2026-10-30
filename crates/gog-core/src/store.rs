@@ -9,6 +9,11 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(dirs::config_dir().ok_or(Error::NoConfigDir)?.join("galaxy-rs"))
 }
 
+/// Larger per-user data (e.g. `~/.local/share/galaxy-rs`): Wine/Proton prefixes.
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(dirs::data_dir().ok_or(Error::NoConfigDir)?.join("galaxy-rs"))
+}
+
 fn tokens_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("auth.json"))
 }
@@ -44,6 +49,14 @@ pub async fn load_manual_installs() -> Result<Vec<PathBuf>> {
 
 pub async fn save_manual_installs(dirs: &[PathBuf]) -> Result<()> {
     write_json(&config_dir()?.join("installs.json"), &dirs).await
+}
+
+pub async fn load_runner_settings() -> Result<Option<crate::proton::RunnerSettings>> {
+    read_json(&config_dir()?.join("runners.json")).await
+}
+
+pub async fn save_runner_settings(settings: &crate::proton::RunnerSettings) -> Result<()> {
+    write_json(&config_dir()?.join("runners.json"), settings).await
 }
 
 fn sync_state_path(product_id: u64) -> Result<PathBuf> {

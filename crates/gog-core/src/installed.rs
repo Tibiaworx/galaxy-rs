@@ -47,6 +47,14 @@ impl InstalledGame {
             .find(|t| t.is_primary)
             .or_else(|| self.play_tasks.first())
     }
+
+    /// Whether the primary task is a Windows program (needs Wine/Proton on Linux).
+    pub fn is_windows_build(&self) -> bool {
+        self.primary_task().is_some_and(|t| {
+            let p = t.path.to_ascii_lowercase();
+            p.ends_with(".exe") || p.ends_with(".bat") || p.ends_with(".lnk")
+        })
+    }
 }
 
 #[derive(Deserialize)]

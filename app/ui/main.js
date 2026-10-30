@@ -9,6 +9,8 @@ let view = "library";
 const syncStatus = new Map();
 /** Installed game ids with an operation in progress (sync / playing). */
 const busy = new Set();
+/** { linux, protons, settings } from runner_options; null until loaded. */
+let runners = null;
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -150,6 +152,72 @@ async function loadLibrary() {
 
 // ---------- Installed games ----------
 
+/** Runner object <-> <select> value ("" = follow the default). */
+function runnerValue(r) {
+  if (!r) return "";
+  return r.type === "proton" ? `proton:${r.name}` : r.type;
+}
+
+function runnerFromValue(v) {
+  if (!v) return null;
+  if (v.startsWith("proton:")) return { type: "proton", name: v.slice(7) };
+  return { type: v };
+}
+
+function runnerLabel(r) {
+  if (r.type === "proton") return `Proton: ${r.name}`;
+  return { auto: "Auto (newest Proton)", wine: "System Wine", native: "Native" }[r.type];
+}
+
+/** Compatibility tool picker for a game (Linux only). */
+function runnerControls(g, disabled) {
+  const current = runners.settings.games[g.id] ?? null;
+  const choices = [{ type: "auto" }, ...runners.protons.map((name) => ({ type: "proton", name })), { type: "wine" }, { type: "native" }];
+  // Keep a saved Proton visible even if it has since been uninstalled.
+  if (current && !choices.some((c) => runnerValue(c) === runnerValue(current))) choices.push(current);
+
+  const select = el(
+    "select",
+    { className: "runner", title: "Compatibility tool", disabled },
+    el("option", { value: "", textContent: `Default · ${runnerLabel(runners.settings.default)}` }),
+    ...choices.map((c) => el("option", { value: runnerValue(c), textContent: runnerLabel(c) }))
+  );
+  select.value = runnerValue(current);
+  select.addEventListener("change", () => setRunner(g, runnerFromValue(select.value)));
+
+  const cfg = el("button", { className: "btn ghost", textContent: "Wine settings", title: "Open winecfg in this game's prefix", disabled });
+  cfg.addEventListener("click", () => openWinecfg(g));
+  return [select, cfg];
+}
+
+async function setRunner(game, runner) {
+  try {
+    await invoke("set_runner", { id: game.id, runner });
+    if (runner) runners.settings.games[game.id] = runner;
+    else delete runners.settings.games[game.id];
+    // The save folders live in the prefix, so look them up again.
+    syncStatus.delete(game.id);
+    await loadInstalled();
+  } catch (e) {
+    setGameStatus(game.id, `Couldn't change compatibility tool: ${e}`, "error");
+  }
+}
+
+async function openWinecfg(game) {
+  busy.add(game.id);
+  setGameStatus(game.id, "Wine settings open…");
+  try {
+    await invoke("open_winecfg", { id: game.id });
+    setGameStatus(game.id, "");
+    syncStatus.delete(game.id);
+  } catch (e) {
+    setGameStatus(game.id, `Couldn't open Wine settings: ${e}`, "error");
+  } finally {
+    busy.delete(game.id);
+    renderInstalled();
+  }
+}
+
 function renderInstalled() {
   const q = query();
   const shown = q ? installed.filter((g) => g.name.toLowerCase().includes(q)) : installed;
@@ -179,7 +247,7 @@ function renderInstalled() {
           el("div", { className: "path", textContent: g.path }),
           el("div", { className: `sync ${st.cls}`, textContent: st.text })
         ),
-        el("div", { className: "actions" }, play, sync)
+        el("div", { className: "actions" }, ...(runners?.linux ? runnerControls(g, isBusy) : []), play, sync)
       );
     })
   );
@@ -196,7 +264,7 @@ function setGameStatus(id, text, cls = "", extra = {}) {
 
 async function loadInstalled() {
   try {
-    installed = await invoke("installed_games");
+    [installed, runners] = await Promise.all([invoke("installed_games"), invoke("runner_options")]);
   } catch (e) {
     setStatus(`Couldn't list installed games: ${e}`, true);
     return;

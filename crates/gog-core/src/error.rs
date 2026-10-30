@@ -37,6 +37,15 @@ pub enum Error {
 
     #[error("could not find the {0} folder")]
     MissingFolder(&'static str),
+
+    #[error("no Steam install found (Proton needs one)")]
+    NoSteam,
+
+    #[error("Proton version \"{0}\" is not installed")]
+    ProtonNotFound(String),
+
+    #[error("{0} runs natively, not in a Wine prefix")]
+    NotWine(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

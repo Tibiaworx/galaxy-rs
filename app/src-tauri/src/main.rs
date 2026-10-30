@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use gog_core::catalog::{self, CatalogPage, CatalogQuery, ProductDetails, Region};
+use gog_core::proton::{self, Runner, RunnerSettings};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport};
 use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session};
 use serde::Serialize;
@@ -133,6 +134,51 @@ async fn find_game(id: u64) -> CmdResult<InstalledGame> {
         .ok_or_else(|| format!("game {id} is not installed"))
 }
 
+/// Save folders depend on which prefix the game runs in.
+async fn path_context(game: &InstalledGame) -> CmdResult<PathContext> {
+    Ok(proton::resolve_for_game(game).await.map_err(err)?.path_context())
+}
+
+#[derive(Serialize)]
+struct RunnerOptions {
+    /// Wine/Proton choices only matter on Linux.
+    linux: bool,
+    /// Installed Proton versions, newest first.
+    protons: Vec<String>,
+    settings: RunnerSettings,
+}
+
+#[tauri::command]
+async fn runner_options() -> CmdResult<RunnerOptions> {
+    Ok(RunnerOptions {
+        linux: cfg!(target_os = "linux"),
+        protons: proton::find_protons().into_iter().map(|p| p.name).collect(),
+        settings: RunnerSettings::load().await.map_err(err)?,
+    })
+}
+
+/// Choose how a game runs; `None` follows the default.
+#[tauri::command]
+async fn set_runner(id: u64, runner: Option<Runner>, state: State<'_, AppState>) -> CmdResult<()> {
+    if state.running.lock().unwrap().contains(&id) {
+        return Err("can't change this while the game is running".into());
+    }
+    let mut settings = RunnerSettings::load().await.map_err(err)?;
+    settings.set_game(id, runner);
+    settings.save().await.map_err(err)
+}
+
+/// Open winecfg in the game's prefix.
+#[tauri::command]
+async fn open_winecfg(id: u64) -> CmdResult<()> {
+    let game = find_game(id).await?;
+    let resolved = proton::resolve_for_game(&game).await.map_err(err)?;
+    tokio::task::spawn_blocking(move || proton::run_in_prefix(&resolved, &game, "winecfg", &[]))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 #[derive(Serialize)]
 struct SaveInfo {
     enabled: bool,
@@ -144,7 +190,8 @@ async fn save_info(id: u64, state: State<'_, AppState>) -> CmdResult<SaveInfo> {
     let game = find_game(id).await?;
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("not logged in")?;
-    let (_, config, locations) = saves::save_locations(session, &game, &PathContext::native())
+    let ctx = path_context(&game).await?;
+    let (_, config, locations) = saves::save_locations(session, &game, &ctx)
         .await
         .map_err(err)?;
     Ok(SaveInfo { enabled: config.enabled, locations })
@@ -153,10 +200,11 @@ async fn save_info(id: u64, state: State<'_, AppState>) -> CmdResult<SaveInfo> {
 #[tauri::command]
 async fn sync_saves(id: u64, resolution: Resolution, state: State<'_, AppState>) -> CmdResult<SyncReport> {
     let game = find_game(id).await?;
+    let ctx = path_context(&game).await?;
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("not logged in")?;
     let opts = SyncOptions { resolution, dry_run: false };
-    saves::sync_game(session, &game, &PathContext::native(), opts)
+    saves::sync_game(session, &game, &ctx, opts)
         .await
         .map_err(err)
 }
@@ -165,10 +213,11 @@ async fn sync_saves(id: u64, resolution: Resolution, state: State<'_, AppState>)
 #[tauri::command]
 async fn play_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
     let game = find_game(id).await?;
+    let runner = proton::resolve_for_game(&game).await.map_err(err)?;
     if !state.running.lock().unwrap().insert(id) {
         return Err(format!("{} is already running", game.name));
     }
-    let result = tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&game)).await;
+    let result = tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&game, &runner)).await;
     state.running.lock().unwrap().remove(&id);
     result.map_err(err)?.map_err(err)
 }
@@ -230,6 +279,9 @@ fn main() {
             save_info,
             sync_saves,
             play_game,
+            runner_options,
+            set_runner,
+            open_winecfg,
             store_catalog,
             store_product,
             open_external
