@@ -1,0 +1,694 @@
+//! Downloading and installing games from GOG's content system (v2 builds),
+//! the way Galaxy does it.
+//!
+//! 1. `content-system.gog.com/products/<id>/os/windows/builds?generation=2`
+//!    lists builds, newest first. We take the newest one not on a beta branch.
+//! 2. Its manifest (zlib JSON) lists depots: one per product (base game, DLCs)
+//!    and language, plus small "GOG depots" holding the `goggame-<id>.info`
+//!    file that says how to launch the game.
+//! 3. Each depot manifest lists files, each made of chunks of up to 10 MiB.
+//!    Chunks are stored zlib-compressed on GOG's CDN under their compressed
+//!    MD5; a `secure_link` request (with the user's token) gives the signed
+//!    CDN URL templates for a product.
+//!
+//! On Linux we always install the Windows build and run it with Proton.
+//! Files are written to `<name>.part` and renamed when complete, so running
+//! an install again resumes it, skipping files that are already there.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt, TryStreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
+
+use crate::error::{check, Error, Result};
+use crate::installed::{self, InstalledGame};
+use crate::store;
+
+const CONTENT_SYSTEM: &str = "https://content-system.gog.com";
+const META_CDN: &str = "https://gog-cdn-fastly.gog.com/content-system/v2/meta";
+const PARALLEL_FILES: usize = 4;
+const PARALLEL_CHUNKS: usize = 4;
+const RETRIES: u32 = 4;
+/// Secure links are valid for a while; refresh well before they run out.
+const LINK_TTL: Duration = Duration::from_secs(15 * 60);
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Written into every folder galaxy-rs installed, so we know it's ours to
+/// uninstall (and which build it is).
+pub const MARKER: &str = ".galaxy-rs-install.json";
+
+/// Returns a valid GOG access token (refreshing it if needed). Installs can
+/// outlive a token, so it's asked for whenever download links are renewed.
+pub type TokenSource = Arc<dyn Fn() -> BoxFuture<'static, Result<String>> + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallPlan {
+    pub product_id: u64,
+    pub name: String,
+    pub build_id: String,
+    pub version: String,
+    /// Folder name inside the install root.
+    pub install_directory: String,
+    pub language: String,
+    pub depots: Vec<DepotRef>,
+    /// Bytes to download (compressed) and to write to disk.
+    pub download_size: u64,
+    pub disk_size: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Progress {
+    /// Bytes written to disk (uncompressed), including files already present.
+    pub done: u64,
+    pub total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+}
+
+/// What [`MARKER`] contains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallRecord {
+    pub product_id: u64,
+    pub build_id: String,
+    pub version: String,
+    pub language: String,
+    pub installed_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct BuildList {
+    items: Vec<Build>,
+}
+
+#[derive(Deserialize)]
+struct Build {
+    build_id: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    version_name: String,
+    link: String,
+    #[serde(default)]
+    generation: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildManifest {
+    base_product_id: String,
+    install_directory: String,
+    depots: Vec<DepotRef>,
+    #[serde(default)]
+    products: Vec<ManifestProduct>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestProduct {
+    name: String,
+    product_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepotRef {
+    manifest: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    compressed_size: u64,
+    product_id: String,
+    #[serde(default)]
+    languages: Vec<String>,
+    #[serde(default)]
+    os_bitness: Vec<String>,
+    #[serde(default)]
+    is_gog_depot: bool,
+}
+
+impl DepotRef {
+    /// Whether this depot belongs to a DLC rather than the base game.
+    pub fn is_dlc(&self, base_product_id: u64) -> bool {
+        self.product_id != base_product_id.to_string()
+    }
+}
+
+#[derive(Deserialize)]
+struct DepotManifest {
+    depot: Depot,
+}
+
+#[derive(Deserialize)]
+struct Depot {
+    items: Vec<Item>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum Item {
+    DepotFile {
+        path: String,
+        #[serde(default)]
+        chunks: Vec<Chunk>,
+    },
+    DepotDirectory {
+        path: String,
+    },
+    DepotLink {
+        path: String,
+        target: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Chunk {
+    md5: String,
+    size: u64,
+    compressed_md5: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SecureLinks {
+    urls: Vec<Endpoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Endpoint {
+    url_format: String,
+    parameters: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    priority: i64,
+}
+
+async fn get_zlib_json<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T> {
+    let bytes = check(http.get(url).send().await?).await?.bytes().await?;
+    // Manifests are zlib-compressed JSON, but a few are served plain.
+    let mut json = Vec::new();
+    if flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut json).is_err() {
+        json = bytes.to_vec();
+    }
+    Ok(serde_json::from_slice(&json)?)
+}
+
+fn meta_url(hash: &str) -> String {
+    format!("{META_CDN}/{}", galaxy_path(hash))
+}
+
+/// `abcdef…` → `ab/cd/abcdef…`, how the CDN shards files.
+fn galaxy_path(hash: &str) -> String {
+    if hash.len() < 4 {
+        return hash.to_owned();
+    }
+    format!("{}/{}/{hash}", &hash[0..2], &hash[2..4])
+}
+
+fn primary_lang(l: &str) -> String {
+    l.split(['-', '_']).next().unwrap_or(l).to_ascii_lowercase()
+}
+
+fn lang_matches(langs: &[String], want: &str) -> bool {
+    let want = primary_lang(want);
+    langs.iter().any(|l| {
+        l == "*" || primary_lang(l) == want || (want == "en" && l.eq_ignore_ascii_case("english"))
+    })
+}
+
+/// Pick the depots to install: the base game and any DLC the user owns, in
+/// `language` (or the first language the game offers if it lacks that one),
+/// 64-bit where there's a choice.
+fn choose_depots(depots: &[DepotRef], base: &str, owned: &HashSet<u64>, language: &str) -> (Vec<DepotRef>, String) {
+    let ours: Vec<&DepotRef> = depots
+        .iter()
+        .filter(|d| d.product_id == base || d.product_id.parse().is_ok_and(|id| owned.contains(&id)))
+        .collect();
+    let mut language = language.to_owned();
+    let content = |lang: &str| ours.iter().filter(|d| !d.is_gog_depot && lang_matches(&d.languages, lang)).count();
+    if content(&language) == 0 {
+        if let Some(l) = ours.iter().filter(|d| !d.is_gog_depot).flat_map(|d| &d.languages).find(|l| *l != "*") {
+            language = l.clone();
+        }
+    }
+    let mut chosen: Vec<DepotRef> = ours
+        .into_iter()
+        .filter(|d| d.is_gog_depot || lang_matches(&d.languages, &language))
+        .cloned()
+        .collect();
+    if chosen.iter().any(|d| d.os_bitness.iter().any(|b| b == "64")) {
+        chosen.retain(|d| d.os_bitness.is_empty() || d.os_bitness.iter().any(|b| b == "64"));
+    }
+    (chosen, language)
+}
+
+/// Work out what installing a game involves (no login needed).
+/// `owned` is the user's owned product ids, to include their DLC.
+pub async fn plan(http: &reqwest::Client, product_id: u64, owned: &HashSet<u64>, language: &str) -> Result<InstallPlan> {
+    let url = format!("{CONTENT_SYSTEM}/products/{product_id}/os/windows/builds?generation=2");
+    let builds: BuildList = check(http.get(url).send().await?).await?.json().await?;
+    let build = builds
+        .items
+        .into_iter()
+        .find(|b| b.branch.is_none() && b.generation == 2)
+        .ok_or(Error::NoBuild(product_id))?;
+    let manifest: BuildManifest = get_zlib_json(http, &build.link).await?;
+    let (depots, language) = choose_depots(&manifest.depots, &manifest.base_product_id, owned, language);
+    if depots.iter().all(|d| d.is_gog_depot) {
+        return Err(Error::NoBuild(product_id));
+    }
+    let name = manifest
+        .products
+        .iter()
+        .find(|p| p.product_id == manifest.base_product_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| manifest.install_directory.clone());
+    Ok(InstallPlan {
+        product_id,
+        name,
+        build_id: build.build_id,
+        version: build.version_name,
+        install_directory: manifest.install_directory,
+        language,
+        download_size: depots.iter().map(|d| d.compressed_size).sum(),
+        disk_size: depots.iter().map(|d| d.size).sum(),
+        depots,
+    })
+}
+
+/// Turn a manifest path (`Data\\Sub\\file`) into safe relative components.
+fn rel_parts(path: &str) -> Vec<&str> {
+    path.split(['\\', '/']).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect()
+}
+
+/// Folder name for the install; never a path.
+fn folder_name(plan: &InstallPlan) -> String {
+    let name: String = rel_parts(&plan.install_directory).join(" ");
+    if name.trim().is_empty() {
+        plan.product_id.to_string()
+    } else {
+        name
+    }
+}
+
+/// Where a game would be installed under `root`.
+pub fn install_dir(plan: &InstallPlan, root: &Path) -> PathBuf {
+    root.join(folder_name(plan))
+}
+
+/// Windows paths are case-insensitive and manifests aren't always consistent
+/// (`Data\a` and `data\b`), so folders are matched ignoring case, keeping the
+/// first spelling seen.
+struct CaseFolder {
+    dirs: HashMap<String, PathBuf>,
+}
+
+impl CaseFolder {
+    fn path(&mut self, root: &Path, manifest_path: &str) -> Option<PathBuf> {
+        let parts = rel_parts(manifest_path);
+        let (file, dirs) = parts.split_last()?;
+        let mut current = root.to_path_buf();
+        let mut key = String::new();
+        for d in dirs {
+            key.push('/');
+            key.push_str(&d.to_lowercase());
+            let next = current.join(d);
+            current = self.dirs.entry(key.clone()).or_insert(next).clone();
+        }
+        Some(current.join(file))
+    }
+}
+
+struct FileJob {
+    path: PathBuf,
+    product_id: String,
+    chunks: Vec<Chunk>,
+    size: u64,
+}
+
+struct Downloader {
+    http: reqwest::Client,
+    token: TokenSource,
+    links: Mutex<HashMap<String, (Vec<Endpoint>, Instant)>>,
+    cancel: Arc<AtomicBool>,
+    done: AtomicU64,
+    files_done: AtomicU64,
+    total: u64,
+    files_total: u64,
+    last_report: StdMutex<Instant>,
+    progress: Box<dyn Fn(Progress) + Send + Sync>,
+}
+
+impl Downloader {
+    fn report(&self, force: bool) {
+        {
+            let mut last = self.last_report.lock().unwrap();
+            if !force && last.elapsed() < PROGRESS_EVERY {
+                return;
+            }
+            *last = Instant::now();
+        }
+        (self.progress)(Progress {
+            done: self.done.load(Ordering::Relaxed),
+            total: self.total,
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total,
+        });
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn endpoints(&self, product_id: &str, refresh: bool) -> Result<Vec<Endpoint>> {
+        let mut links = self.links.lock().await;
+        if let Some((eps, at)) = links.get(product_id) {
+            if !refresh && at.elapsed() < LINK_TTL {
+                return Ok(eps.clone());
+            }
+        }
+        let token = (self.token)().await?;
+        let url = format!("{CONTENT_SYSTEM}/products/{product_id}/secure_link?_version=2&generation=2&path=/");
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        let mut eps = check(resp).await?.json::<SecureLinks>().await?.urls;
+        eps.sort_by_key(|e| std::cmp::Reverse(e.priority));
+        links.insert(product_id.to_owned(), (eps.clone(), Instant::now()));
+        Ok(eps)
+    }
+
+    async fn chunk(&self, product_id: &str, chunk: &Chunk) -> Result<Vec<u8>> {
+        let mut last_err = None;
+        for attempt in 0..RETRIES {
+            self.check_cancel()?;
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+            }
+            let eps = match self.endpoints(product_id, attempt > 0).await {
+                Ok(e) => e,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            for ep in &eps {
+                match self.try_chunk(ep, chunk).await {
+                    Ok(data) => return Ok(data),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        Err(last_err.unwrap_or(Error::Corrupt(chunk.compressed_md5.clone())))
+    }
+
+    async fn try_chunk(&self, ep: &Endpoint, chunk: &Chunk) -> Result<Vec<u8>> {
+        let compressed = check(self.http.get(chunk_url(ep, &chunk.compressed_md5)).send().await?)
+            .await?
+            .bytes()
+            .await?;
+        let expected = chunk.md5.clone();
+        let size = chunk.size;
+        // Decompressing and hashing 10 MiB is CPU work; keep it off the runtime.
+        tokio::task::spawn_blocking(move || {
+            let mut data = Vec::with_capacity(size as usize);
+            flate2::read::ZlibDecoder::new(&compressed[..]).read_to_end(&mut data)?;
+            if format!("{:x}", md5::compute(&data)) != expected {
+                return Err(Error::Corrupt(expected));
+            }
+            Ok(data)
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
+    }
+
+    async fn file(self: Arc<Self>, job: FileJob) -> Result<()> {
+        self.check_cancel()?;
+        if let Some(dir) = job.path.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        let mut part = job.path.clone().into_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let mut out = tokio::fs::File::create(&part).await?;
+        // Each chunk future owns what it needs, so the whole install stays `Send`.
+        let mut chunks = stream::iter(job.chunks)
+            .map(|c| {
+                let (dl, product_id) = (self.clone(), job.product_id.clone());
+                async move { dl.chunk(&product_id, &c).await }
+            })
+            .buffered(PARALLEL_CHUNKS);
+        while let Some(data) = chunks.next().await {
+            let data = data?;
+            out.write_all(&data).await?;
+            self.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.report(false);
+        }
+        out.flush().await?;
+        drop(out);
+        tokio::fs::rename(&part, &job.path).await?;
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+        self.report(false);
+        Ok(())
+    }
+}
+
+fn chunk_url(ep: &Endpoint, hash: &str) -> String {
+    let mut url = ep.url_format.clone();
+    for (key, value) in &ep.parameters {
+        let mut value = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if key == "path" {
+            value = format!("{value}/{}", galaxy_path(hash));
+        }
+        url = url.replace(&format!("{{{key}}}"), &value);
+    }
+    url
+}
+
+/// Download and install a planned game into `root/<folder>`, then register it
+/// as installed. Cancelling (via `cancel`) leaves finished files in place, so
+/// installing again picks up where it stopped.
+pub async fn install(
+    http: &reqwest::Client,
+    plan: &InstallPlan,
+    root: &Path,
+    token: TokenSource,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+    cancel: Arc<AtomicBool>,
+) -> Result<InstalledGame> {
+    let dir = install_dir(plan, root);
+    tokio::fs::create_dir_all(&dir).await?;
+
+    // Collect every file from every depot; later depots win on duplicates.
+    let mut folders = CaseFolder { dirs: HashMap::new() };
+    let mut files: Vec<FileJob> = Vec::new();
+    let mut index: HashMap<PathBuf, usize> = HashMap::new();
+    let mut links: Vec<(PathBuf, String)> = Vec::new();
+    let mut empty_dirs: Vec<PathBuf> = Vec::new();
+    for depot in &plan.depots {
+        let manifest: DepotManifest = get_zlib_json(http, &meta_url(&depot.manifest)).await?;
+        for item in manifest.depot.items {
+            match item {
+                Item::DepotFile { path, chunks } => {
+                    let Some(path) = folders.path(&dir, &path) else { continue };
+                    let job = FileJob {
+                        size: chunks.iter().map(|c| c.size).sum(),
+                        path: path.clone(),
+                        product_id: depot.product_id.clone(),
+                        chunks,
+                    };
+                    match index.get(&path) {
+                        Some(&i) => files[i] = job,
+                        None => {
+                            index.insert(path, files.len());
+                            files.push(job);
+                        }
+                    }
+                }
+                Item::DepotDirectory { path } => {
+                    // Resolve a dummy file inside to apply the same case folding.
+                    if let Some(p) = folders.path(&dir, &format!("{path}\\.")) {
+                        empty_dirs.extend(p.parent().map(Path::to_path_buf));
+                    }
+                }
+                Item::DepotLink { path, target } => {
+                    if let Some(p) = folders.path(&dir, &path) {
+                        links.push((p, rel_parts(&target).join("/")));
+                    }
+                }
+                Item::Other => {}
+            }
+        }
+    }
+
+    // Files already complete from an earlier, interrupted install are kept.
+    let total = files.iter().map(|f| f.size).sum();
+    let files_total = files.len() as u64;
+    let mut done = 0;
+    let mut files_done = 0;
+    let mut todo = Vec::new();
+    for f in files {
+        let existing = tokio::fs::metadata(&f.path).await.ok();
+        if existing.is_some_and(|m| m.is_file() && m.len() == f.size) {
+            done += f.size;
+            files_done += 1;
+        } else {
+            todo.push(f);
+        }
+    }
+
+    let dl = Arc::new(Downloader {
+        http: http.clone(),
+        token,
+        links: Mutex::new(HashMap::new()),
+        cancel,
+        done: AtomicU64::new(done),
+        files_done: AtomicU64::new(files_done),
+        total,
+        files_total,
+        last_report: StdMutex::new(Instant::now() - PROGRESS_EVERY),
+        progress: Box::new(progress),
+    });
+    dl.report(true);
+    stream::iter(todo)
+        .map(|job| dl.clone().file(job))
+        .buffer_unordered(PARALLEL_FILES)
+        .try_collect::<Vec<()>>()
+        .await?;
+
+    for d in empty_dirs {
+        tokio::fs::create_dir_all(d).await?;
+    }
+    #[cfg(unix)]
+    for (path, target) in links {
+        let _ = tokio::fs::remove_file(&path).await;
+        tokio::fs::symlink(target, &path).await?;
+    }
+    #[cfg(not(unix))]
+    let _ = links;
+    dl.report(true);
+
+    let record = InstallRecord {
+        product_id: plan.product_id,
+        build_id: plan.build_id.clone(),
+        version: plan.version.clone(),
+        language: plan.language.clone(),
+        installed_at: Utc::now(),
+    };
+    tokio::fs::write(dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
+    installed::add_manual_install(&dir).await?.ok_or(Error::NoGameInfo(dir))
+}
+
+pub fn read_record(dir: &Path) -> Option<InstallRecord> {
+    serde_json::from_slice(&std::fs::read(dir.join(MARKER)).ok()?).ok()
+}
+
+/// Delete a game galaxy-rs installed. Its Proton prefix (and so its local
+/// saves) is kept. Games installed some other way are never deleted.
+pub async fn uninstall(game: &InstalledGame) -> Result<()> {
+    if read_record(&game.path).is_none_or(|r| r.product_id != game.id) {
+        return Err(Error::NotManaged(game.name.clone()));
+    }
+    tokio::fs::remove_dir_all(&game.path).await?;
+    installed::remove_manual_install(&game.path).await
+}
+
+/// Where new games go: the saved choice, else `~/Games/GOG`.
+pub async fn install_root() -> Result<PathBuf> {
+    if let Some(root) = store::load_settings().await?.install_root {
+        return Ok(root);
+    }
+    Ok(dirs::home_dir().ok_or(Error::MissingFolder("home"))?.join("Games").join("GOG"))
+}
+
+pub async fn set_install_root(root: PathBuf) -> Result<()> {
+    let mut settings = store::load_settings().await?;
+    settings.install_root = Some(root);
+    store::save_settings(&settings).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depot(pid: &str, langs: &[&str], bits: &[&str], gog: bool) -> DepotRef {
+        DepotRef {
+            manifest: format!("{pid}-{}", langs.join(",")),
+            size: 10,
+            compressed_size: 5,
+            product_id: pid.into(),
+            languages: langs.iter().map(|s| s.to_string()).collect(),
+            os_bitness: bits.iter().map(|s| s.to_string()).collect(),
+            is_gog_depot: gog,
+        }
+    }
+
+    #[test]
+    fn chooses_language_bitness_and_owned_dlc() {
+        let depots = vec![
+            depot("1", &["en-US"], &["64"], false),
+            depot("1", &["en-US"], &["32"], false),
+            depot("1", &["de-DE"], &["64"], false),
+            depot("1", &["*"], &[], false),
+            depot("1", &["en-US"], &["64"], true),
+            depot("2", &["English"], &[], false),
+            depot("3", &["en-US"], &[], false),
+        ];
+        let owned: HashSet<u64> = [2].into();
+        let (chosen, lang) = choose_depots(&depots, "1", &owned, "en-US");
+        let ids: Vec<&str> = chosen.iter().map(|d| d.manifest.as_str()).collect();
+        assert_eq!(ids, ["1-en-US", "1-*", "1-en-US", "2-English"]);
+        assert_eq!(lang, "en-US");
+    }
+
+    #[test]
+    fn falls_back_to_available_language() {
+        let depots = vec![depot("1", &["de-DE"], &[], false), depot("1", &["fr-FR"], &[], false)];
+        let (chosen, lang) = choose_depots(&depots, "1", &HashSet::new(), "en-US");
+        assert_eq!(lang, "de-DE");
+        assert_eq!(chosen.len(), 1);
+    }
+
+    #[test]
+    fn builds_chunk_urls() {
+        let ep: Endpoint = serde_json::from_str(
+            r#"{"url_format":"{base_url}/token=nva={expires_at}~token={token}{path}",
+                "parameters":{"base_url":"https://cdn","path":"/content-system/v2/store/1","token":"t","expires_at":5},
+                "priority":10}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_url(&ep, "abcdef0123"),
+            "https://cdn/token=nva=5~token=t/content-system/v2/store/1/ab/cd/abcdef0123"
+        );
+    }
+
+    /// Apps run installs on a multi-threaded runtime, so the future must be `Send`.
+    #[allow(dead_code)]
+    fn install_future_is_send(plan: &InstallPlan, token: TokenSource) {
+        fn assert_send<T: Send>(_: T) {}
+        assert_send(install(&reqwest::Client::new(), plan, Path::new("/"), token, |_| {}, Arc::default()));
+    }
+
+    #[test]
+    fn folds_folder_case_and_blocks_traversal() {
+        let mut f = CaseFolder { dirs: HashMap::new() };
+        let root = Path::new("/g");
+        assert_eq!(f.path(root, r"Data\a.txt").unwrap(), Path::new("/g/Data/a.txt"));
+        assert_eq!(f.path(root, r"DATA\sub\b.txt").unwrap(), Path::new("/g/Data/sub/b.txt"));
+        assert_eq!(f.path(root, r"..\..\etc\passwd").unwrap(), Path::new("/g/etc/passwd"));
+    }
+}

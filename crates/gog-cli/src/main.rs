@@ -30,7 +30,26 @@ enum Command {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+        #[arg(long, value_enum, default_value = "title")]
+        sort: LibrarySort,
     },
+    /// Download and install a game (the Windows build, run with Proton on Linux).
+    Install {
+        id: u64,
+        /// Folder to install into (a subfolder is created); default from `install-dir`.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Preferred language, e.g. en-US, de-DE.
+        #[arg(long, default_value = "en-US")]
+        lang: String,
+        /// Only show what would be downloaded.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete a game installed by galaxy-rs (its Proton prefix and saves are kept).
+    Uninstall { id: u64 },
+    /// Show or set the folder new games are installed into.
+    InstallDir { dir: Option<PathBuf> },
     /// List installed games.
     Installed,
     /// Register a folder containing a GOG game (one with a goggame-*.info file).
@@ -96,6 +115,16 @@ enum StoreSort {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum LibrarySort {
+    Title,
+    /// Most recently purchased first.
+    Purchased,
+    /// Newest release first.
+    Released,
+    Rating,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Keep {
     Local,
     Cloud,
@@ -110,7 +139,22 @@ async fn main() -> Result<()> {
             println!("Logged out.");
             Ok(())
         }
-        Command::Library { json } => library(json).await,
+        Command::Library { json, sort } => library(json, sort).await,
+        Command::Install { id, dir, lang, dry_run } => install(id, dir, &lang, dry_run).await,
+        Command::Uninstall { id } => {
+            let game = installed_game(id).await?;
+            gog_core::install::uninstall(&game).await?;
+            println!("Uninstalled {} (deleted {}).", game.name, game.path.display());
+            Ok(())
+        }
+        Command::InstallDir { dir } => {
+            if let Some(dir) = dir {
+                std::fs::create_dir_all(&dir)?;
+                gog_core::install::set_install_root(dir.canonicalize()?).await?;
+            }
+            println!("{}", gog_core::install::install_root().await?.display());
+            Ok(())
+        }
         Command::Installed => {
             for g in installed::installed_games().await? {
                 let cloud = if g.client_id.is_some() { "" } else { " (no client id)" };
@@ -197,8 +241,14 @@ async fn login(code: Option<String>) -> Result<()> {
     Ok(())
 }
 
-async fn library(json: bool) -> Result<()> {
-    let games = session().await?.library().await?;
+async fn library(json: bool, sort: LibrarySort) -> Result<()> {
+    let mut games = session().await?.library().await?;
+    match sort {
+        LibrarySort::Title => {}
+        LibrarySort::Purchased => games.sort_by_key(|g| g.purchase_order),
+        LibrarySort::Released => games.sort_by(|a, b| b.release_date.cmp(&a.release_date)),
+        LibrarySort::Rating => games.sort_by_key(|g| std::cmp::Reverse(g.rating)),
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&games)?);
         return Ok(());
@@ -213,6 +263,76 @@ async fn library(json: bool) -> Result<()> {
     }
     println!("\n{} games", games.len());
     Ok(())
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+async fn install(id: u64, dir: Option<PathBuf>, lang: &str, dry_run: bool) -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let mut session = session().await?;
+    let owned = session.library().await?.into_iter().map(|g| g.id).collect();
+    let http = gog_core::http_client();
+    let plan = gog_core::install::plan(&http, id, &owned, lang).await?;
+    let root = match dir {
+        Some(d) => d,
+        None => gog_core::install::install_root().await?,
+    };
+    let target = gog_core::install::install_dir(&plan, &root);
+    println!(
+        "{} (build {}, {}, {})\n  download {}, on disk {}\n  into {}",
+        plan.name,
+        plan.version,
+        plan.language,
+        if plan.depots.iter().any(|d| d.is_dlc(id)) { "with DLC" } else { "no DLC" },
+        gib(plan.download_size),
+        gib(plan.disk_size),
+        target.display()
+    );
+    if dry_run {
+        return Ok(());
+    }
+
+    let session = Arc::new(tokio::sync::Mutex::new(session));
+    let token: gog_core::install::TokenSource = Arc::new(move || {
+        let session = session.clone();
+        Box::pin(async move { session.lock().await.access_token().await })
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let started = std::time::Instant::now();
+    let result = gog_core::install::install(
+        &http,
+        &plan,
+        &root,
+        token,
+        |p| {
+            let pct = if p.total > 0 { p.done as f64 * 100.0 / p.total as f64 } else { 100.0 };
+            print!("\r  {pct:5.1}%  {} / {}  ({}/{} files)   ", gib(p.done), gib(p.total), p.files_done, p.files_total);
+            let _ = io::stdout().flush();
+        },
+        cancel,
+    )
+    .await;
+    println!();
+    match result {
+        Ok(game) => {
+            println!("Installed {} in {:.0?}.", game.name, started.elapsed());
+            let runner = proton::resolve_for_game(&game).await?;
+            println!("It will run with {}. Play it with `galaxy-rs play {id}`.", runner.describe());
+            Ok(())
+        }
+        Err(gog_core::Error::Cancelled) => bail!("cancelled; run the same command again to resume"),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn save_info(id: u64) -> Result<()> {

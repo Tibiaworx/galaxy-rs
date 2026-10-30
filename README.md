@@ -15,11 +15,13 @@ equally well on **Linux** and Windows.
 | Log in with your GOG account (OAuth, incl. 2FA) | ✅ Working |
 | Remember login, auto-refresh tokens | ✅ Working |
 | Owned-games library with covers, search, platform info | ✅ Working |
+| Sort owned games (title, purchase date, release date, rating, genre, installed) | ✅ Working |
 | Store: browse, search, sort, prices in your currency, product pages | ✅ Working (buying opens GOG.com) |
 | Detect installed games (GOG Galaxy installs + added folders) | ✅ Working |
 | Cloud saves, synced before launch and after exit like Galaxy | ✅ Working |
 | Launch games (waits for launcher + child processes) | ✅ Windows; Linux via Proton (or Wine) |
-| Download / install / update games (v2 depots) | 🚧 Next |
+| Download / install / uninstall games (v2 depots, resumable, owned DLC) | ✅ Working |
+| Update installed games | 📋 Planned |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
 
@@ -34,6 +36,8 @@ galaxy-rs/
 │   │   ├── catalog.rs Store catalog + product pages (catalog.gog.com, api.gog.com)
 │   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
 │   │   ├── content.rs Build manifests → each game's own client id/secret
+│   │   ├── install.rs Download + install games from v2 depots
+│   │   ├── proton.rs  Finds Proton, per-game runner and prefix
 │   │   ├── saves/     Cloud saves: locations, cloud storage API, sync engine
 │   │   ├── launch.rs  Starts a game and waits until it has really exited
 │   │   └── store.rs   Login, sync state and backups in the config dir
@@ -94,6 +98,32 @@ freely between galaxy-rs and the official client on other machines.
 Uploads and downloads run 8 at a time; a first sync of ~60 Witcher 3 saves takes about 20 s,
 and later syncs about 1 s.
 
+### Installing games
+
+Installs use GOG's content system, like Galaxy:
+
+1. The newest non-beta **v2 Windows build** of the game is picked
+   (`content-system.gog.com/products/<id>/os/windows/builds?generation=2`). On Linux the
+   Windows build is what runs under Proton. Games with only older (v1) builds can't be
+   installed yet.
+2. From its manifest, galaxy-rs takes the depots for the base game and **any DLC you own**,
+   in your language (English, else the first language the game has), 64-bit where both exist.
+   A small GOG depot provides `goggame-<id>.info`, which says how to launch the game.
+3. Files are downloaded in chunks (4 files × 4 chunks at a time) through signed CDN links
+   from `secure_link`, and each chunk's MD5 is checked. Files are written as `*.part` and
+   renamed when complete, so a cancelled or failed install **resumes** where it stopped.
+4. Games go into `~/Games/GOG/<game>` by default (**Change folder…** in the install dialog,
+   or `galaxy-rs install-dir PATH`). A `.galaxy-rs-install.json` file marks the folder as
+   installed by galaxy-rs. Only such folders can be **uninstalled** (deleted) from the app.
+   Uninstalling keeps the game's Proton prefix, and with it any local saves.
+
+In the app: open a game from **Owned games** and press **Install**. Progress shows on the
+game page, its library cover and in **Downloads**. Once it's installed, choose the Proton
+version on the **Installed** tab and press **Play**.
+
+Not done yet: updating installed games, redistributables (DirectX/VC++ installers; Proton
+covers most of these), and choosing the language.
+
 ### Proton (Linux)
 
 Windows builds run through Proton, the same way Steam runs them:
@@ -126,7 +156,8 @@ the same code. A future Linux-only front end could reuse it too.
 
 ### Desktop app
 Download the installer from the **Releases** page, or build it yourself (below).
-Click **Log in**, sign in with GOG, and your library appears. **Store** browses the GOG
+Click **Log in**, sign in with GOG, and your library appears (sort it with the menu
+next to the search box). Open a game and press **Install** to download it. **Store** browses the GOG
 catalog; click any game, in the store or your library, to open its page. The **Installed** tab
 lists games installed by GOG Galaxy (Windows) plus any folder you add with
 **Add game folder**. Use **Play** or **Sync saves** from there.
@@ -136,6 +167,10 @@ lists games installed by GOG Galaxy (Windows) plus any folder you add with
 galaxy-rs login            # prints a URL; paste back the redirect URL after logging in
 galaxy-rs library          # table of owned games (W/M/L = Windows/macOS/Linux)
 galaxy-rs library --json   # same, as JSON
+galaxy-rs library --sort purchased|released|rating|title
+galaxy-rs install ID       # download + install (--dir ROOT, --lang de-DE, --dry-run); Ctrl-C, re-run to resume
+galaxy-rs uninstall ID     # delete a game galaxy-rs installed (prefix + saves kept)
+galaxy-rs install-dir [DIR]            # show / set where games are installed
 galaxy-rs installed        # installed games
 galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)
 galaxy-rs save-info ID     # save folders + files in the cloud

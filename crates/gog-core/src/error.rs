@@ -46,6 +46,18 @@ pub enum Error {
 
     #[error("{0} runs natively, not in a Wine prefix")]
     NotWine(String),
+
+    #[error("cancelled")]
+    Cancelled,
+
+    #[error("download of chunk {0} failed or was corrupt")]
+    Corrupt(String),
+
+    #[error("installed into {0}, but no goggame-*.info file was found there")]
+    NoGameInfo(std::path::PathBuf),
+
+    #[error("{0} wasn't installed by galaxy-rs, so it won't be deleted")]
+    NotManaged(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

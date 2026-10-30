@@ -51,6 +51,22 @@ pub async fn save_manual_installs(dirs: &[PathBuf]) -> Result<()> {
     write_json(&config_dir()?.join("installs.json"), &dirs).await
 }
 
+/// General app settings.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    /// Where new games are installed (default `~/Games/GOG`).
+    #[serde(default)]
+    pub install_root: Option<PathBuf>,
+}
+
+pub async fn load_settings() -> Result<Settings> {
+    Ok(read_json(&config_dir()?.join("settings.json")).await?.unwrap_or_default())
+}
+
+pub async fn save_settings(settings: &Settings) -> Result<()> {
+    write_json(&config_dir()?.join("settings.json"), settings).await
+}
+
 pub async fn load_runner_settings() -> Result<Option<crate::proton::RunnerSettings>> {
     read_json(&config_dir()?.join("runners.json")).await
 }

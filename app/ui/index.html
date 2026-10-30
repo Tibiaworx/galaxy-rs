@@ -13,7 +13,7 @@
       <button class="nav-item" data-view="store">Store</button>
       <button class="nav-item active" data-view="library">Owned games</button>
       <button class="nav-item" data-view="installed">Installed</button>
-      <button class="nav-item" disabled title="Coming later">Downloads</button>
+      <button class="nav-item" data-view="downloads">Downloads <span id="dl-count" class="nav-count"></span></button>
     </nav>
     <div class="account">
       <span id="user-label">Not logged in</span>
@@ -30,6 +30,17 @@
         <button data-sort="new">New</button>
         <button data-sort="discounted">On sale</button>
       </div>
+      <select id="lib-sort" class="select" title="Sort" hidden>
+        <option value="title">Title A–Z</option>
+        <option value="title_desc">Title Z–A</option>
+        <option value="purchased">Recently purchased</option>
+        <option value="purchased_old">Oldest purchases</option>
+        <option value="released">Newest releases</option>
+        <option value="released_old">Oldest releases</option>
+        <option value="rating">Your rating</option>
+        <option value="genre">Genre</option>
+        <option value="installed">Installed first</option>
+      </select>
       <input id="search" type="search" placeholder="Search" autocomplete="off">
       <button id="add-btn" class="btn ghost" hidden>Add game folder</button>
       <button id="refresh-btn" class="btn ghost" title="Refresh">&#x21bb;</button>
@@ -42,6 +53,7 @@
     </section>
     <section id="grid" class="grid"></section>
     <section id="installed" class="list" hidden></section>
+    <section id="downloads" class="list" hidden></section>
     <section id="product" class="product" hidden></section>
   </main>
 

@@ -16,6 +16,15 @@ pub struct Game {
     pub url: String,
     pub category: String,
     pub platforms: Platforms,
+    /// `YYYY-MM-DD`, if GOG knows it.
+    #[serde(default)]
+    pub release_date: Option<String>,
+    /// The user's rating, 0 if not rated.
+    #[serde(default)]
+    pub rating: u32,
+    /// 0 for the most recent purchase, counting up to the oldest.
+    #[serde(default)]
+    pub purchase_order: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,6 +54,16 @@ struct RawProduct {
     category: String,
     #[serde(default)]
     works_on: RawWorksOn,
+    #[serde(default)]
+    release_date: Option<RawDate>,
+    #[serde(default)]
+    rating: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawDate {
+    /// e.g. `2022-10-18 00:00:00.000000`
+    date: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -76,6 +95,9 @@ impl From<RawProduct> for Game {
                 mac: p.works_on.mac,
                 linux: p.works_on.linux,
             },
+            release_date: p.release_date.and_then(|d| d.date.get(..10).map(str::to_owned)),
+            rating: p.rating.unwrap_or(0),
+            purchase_order: 0,
         }
     }
 }
@@ -90,7 +112,8 @@ impl<'a> Library<'a> {
         Self { http, token }
     }
 
-    /// All owned games (mediaType=1 excludes movies), sorted by title.
+    /// All owned games (mediaType=1 excludes movies), sorted by title, with
+    /// `purchase_order` filled in (fetched newest purchase first).
     pub async fn owned_games(&self) -> Result<Vec<Game>> {
         let mut games = Vec::new();
         let mut page = 1;
@@ -99,7 +122,7 @@ impl<'a> Library<'a> {
                 .http
                 .get(PRODUCTS_URL)
                 .bearer_auth(self.token)
-                .query(&[("mediaType", "1"), ("page", &page.to_string())])
+                .query(&[("mediaType", "1"), ("sortBy", "date_purchased"), ("page", &page.to_string())])
                 .send()
                 .await?;
             let data: ProductPage = check(resp).await?.json().await?;
@@ -108,6 +131,9 @@ impl<'a> Library<'a> {
                 break;
             }
             page += 1;
+        }
+        for (i, g) in games.iter_mut().enumerate() {
+            g.purchase_order = i;
         }
         games.sort_by_key(|g| g.title.to_lowercase());
         Ok(games)
@@ -126,12 +152,16 @@ mod tests {
                 "id": 1207658924, "title": "Unreal Tournament 2004",
                 "image": "//images-2.gog.com/abc", "url": "/game/ut2004",
                 "category": "Shooter",
-                "worksOn": {"Windows": true, "Mac": false, "Linux": true}
+                "worksOn": {"Windows": true, "Mac": false, "Linux": true},
+                "releaseDate": {"date": "2004-03-16 00:00:00.000000", "timezone_type": 1, "timezone": "+02:00"},
+                "rating": 4
             }]
         }"#;
         let page: ProductPage = serde_json::from_str(json).unwrap();
         let game = Game::from(page.products.into_iter().next().unwrap());
         assert_eq!(game.image, "https://images-2.gog.com/abc_392.jpg");
         assert!(game.platforms.windows && game.platforms.linux && !game.platforms.mac);
+        assert_eq!(game.release_date.as_deref(), Some("2004-03-16"));
+        assert_eq!(game.rating, 4);
     }
 }

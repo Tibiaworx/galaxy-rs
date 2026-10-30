@@ -21,6 +21,9 @@ pub struct InstalledGame {
     pub client_id: Option<String>,
     pub play_tasks: Vec<PlayTask>,
     pub source: InstallSource,
+    /// Installed by galaxy-rs (so it can be uninstalled from here).
+    #[serde(default)]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +130,7 @@ pub fn read_install(dir: &Path, source: InstallSource) -> Option<InstalledGame> 
             client_id: info.client_id,
             play_tasks,
             source,
+            managed: dir.join(crate::install::MARKER).is_file(),
         });
     }
     None
@@ -169,6 +173,13 @@ pub async fn add_manual_install(dir: &Path) -> Result<Option<InstalledGame>> {
         store::save_manual_installs(&dirs).await?;
     }
     Ok(Some(game))
+}
+
+/// Forget a folder added with [`add_manual_install`].
+pub async fn remove_manual_install(dir: &Path) -> Result<()> {
+    let mut dirs = store::load_manual_installs().await?;
+    dirs.retain(|d| d != dir);
+    store::save_manual_installs(&dirs).await
 }
 
 #[cfg(windows)]

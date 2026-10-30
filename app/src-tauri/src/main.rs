@@ -1,15 +1,18 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use gog_core::catalog::{self, CatalogPage, CatalogQuery, ProductDetails, Region};
+use gog_core::install::{self, InstallPlan, Progress, TokenSource};
 use gog_core::proton::{self, Runner, RunnerSettings};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport};
 use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
@@ -21,6 +24,10 @@ struct AppState {
     running: StdMutex<HashSet<u64>>,
     /// Store country/currency, looked up once per login state.
     region: Mutex<Option<Region>>,
+    /// Owned product ids from the last library load (to include owned DLC in installs).
+    owned: StdMutex<HashSet<u64>>,
+    /// Running installs, with the flag that cancels each one.
+    installs: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -99,7 +106,118 @@ async fn logout(state: State<'_, AppState>) -> CmdResult<()> {
 async fn library(state: State<'_, AppState>) -> CmdResult<Vec<Game>> {
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("not logged in")?;
-    session.library().await.map_err(err)
+    let games = session.library().await.map_err(err)?;
+    *state.owned.lock().unwrap() = games.iter().map(|g| g.id).collect();
+    Ok(games)
+}
+
+#[derive(Serialize)]
+struct InstallInfo {
+    plan: InstallPlan,
+    /// Folder the game will be installed into.
+    target: PathBuf,
+    root: PathBuf,
+    /// Free space in the install root, if known.
+    free: Option<u64>,
+}
+
+async fn plan_install(id: u64, state: &AppState) -> CmdResult<InstallPlan> {
+    let owned = state.owned.lock().unwrap().clone();
+    install::plan(&gog_core::http_client(), id, &owned, "en-US").await.map_err(err)
+}
+
+/// What installing a game would download, and where to.
+#[tauri::command]
+async fn install_info(id: u64, state: State<'_, AppState>) -> CmdResult<InstallInfo> {
+    let plan = plan_install(id, &state).await?;
+    let root = install::install_root().await.map_err(err)?;
+    Ok(InstallInfo { target: install::install_dir(&plan, &root), free: free_space(&root), root, plan })
+}
+
+/// Free bytes on the disk holding `dir` (or its nearest existing parent).
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let existing = dir.ancestors().find(|d| d.exists())?;
+    let out = std::process::Command::new("df").args(["-B1", "--output=avail"]).arg(existing).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
+}
+
+/// Let the user pick where new games are installed.
+#[tauri::command]
+async fn choose_install_root(app: AppHandle) -> CmdResult<Option<PathBuf>> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose where to install games")
+        .pick_folder(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.map_err(err)? else {
+        return Ok(None);
+    };
+    let dir = path.into_path().map_err(err)?;
+    install::set_install_root(dir.clone()).await.map_err(err)?;
+    Ok(Some(dir))
+}
+
+#[derive(Clone, Serialize)]
+struct InstallEvent {
+    id: u64,
+    #[serde(flatten)]
+    progress: Progress,
+}
+
+/// Download and install a game. Progress arrives as `install-progress` events;
+/// resolves with the installed game when done.
+#[tauri::command]
+async fn install_game(id: u64, app: AppHandle, state: State<'_, AppState>) -> CmdResult<InstalledGame> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut installs = state.installs.lock().unwrap();
+        if installs.contains_key(&id) {
+            return Err("already installing".into());
+        }
+        installs.insert(id, cancel.clone());
+    }
+    let result = async {
+        let plan = plan_install(id, &state).await?;
+        let root = install::install_root().await.map_err(err)?;
+        let handle = app.clone();
+        let token: TokenSource = Arc::new(move || {
+            let app = handle.clone();
+            Box::pin(async move {
+                let state = app.state::<AppState>();
+                let mut guard = state.session.lock().await;
+                guard.as_mut().ok_or(gog_core::Error::NotLoggedIn)?.access_token().await
+            })
+        });
+        let emitter = app.clone();
+        let progress = move |progress: Progress| {
+            let _ = emitter.emit("install-progress", InstallEvent { id, progress });
+        };
+        install::install(&gog_core::http_client(), &plan, &root, token, progress, cancel)
+            .await
+            .map_err(err)
+    }
+    .await;
+    state.installs.lock().unwrap().remove(&id);
+    result
+}
+
+#[tauri::command]
+fn cancel_install(id: u64, state: State<'_, AppState>) {
+    if let Some(flag) = state.installs.lock().unwrap().get(&id) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Delete a game galaxy-rs installed (its prefix and saves are kept).
+#[tauri::command]
+async fn uninstall_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
+    let game = find_game(id).await?;
+    if state.running.lock().unwrap().contains(&id) {
+        return Err(format!("{} is running", game.name));
+    }
+    install::uninstall(&game).await.map_err(err)
 }
 
 #[tauri::command]
@@ -280,6 +398,11 @@ fn main() {
             sync_saves,
             play_game,
             runner_options,
+            install_info,
+            choose_install_root,
+            install_game,
+            cancel_install,
+            uninstall_game,
             set_runner,
             open_winecfg,
             store_catalog,

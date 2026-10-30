@@ -1,4 +1,5 @@
 const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
 let games = [];
@@ -11,9 +12,21 @@ const syncStatus = new Map();
 const busy = new Set();
 /** { linux, protons, settings } from runner_options; null until loaded. */
 let runners = null;
+/** Installs started this session, by id: { name, image, state, progress, error }.
+ *  state: "running" | "done" | "failed" | "cancelled". */
+const installs = new Map();
+/** Owned-games sort order (see #lib-sort). */
+let librarySort = "title";
+try {
+  librarySort = localStorage.getItem("librarySort") || "title";
+} catch {
+  // Storage can be unavailable; the default is fine.
+}
 
 function el(tag, props = {}, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
+  const { dataset, ...rest } = props;
+  const node = Object.assign(document.createElement(tag), rest);
+  if (dataset) Object.assign(node.dataset, dataset);
   node.append(...children);
   return node;
 }
@@ -108,17 +121,226 @@ function askConflict(game, report) {
   );
 }
 
+// ---------- Installing ----------
+
+function gib(bytes) {
+  return bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / (1 << 20)))} MB`;
+}
+
+/** Show what an install involves and ask where; then install. */
+async function startInstall(id, name, image) {
+  if (installs.get(id)?.state === "running") return switchView("downloads");
+  let info;
+  setStatus("Preparing install…");
+  try {
+    info = await invoke("install_info", { id });
+    setStatus("");
+  } catch (e) {
+    setStatus("");
+    await showModal(`Can't install ${name}`, [el("p", { textContent: String(e) })], [{ label: "OK", value: null, primary: true }]);
+    return;
+  }
+  for (;;) {
+    const low = info.free != null && info.free < info.plan.disk_size;
+    const body = [
+      el("p", { textContent: `Version ${info.plan.version} · ${info.plan.language}` }),
+      el("p", { textContent: `Download ${gib(info.plan.download_size)}, ${gib(info.plan.disk_size)} on disk.` }),
+      el("p", {}, "Install to ", el("code", { textContent: info.target })),
+    ];
+    if (info.free != null) {
+      body.push(el("p", { className: low ? "error-text" : "muted", textContent: `${gib(info.free)} free${low ? " — not enough space" : ""}` }));
+    }
+    if (runners?.linux || runners === null) {
+      body.push(el("p", { className: "muted", textContent: "The Windows version is installed and played with Proton." }));
+    }
+    const choice = await showModal(`Install ${info.plan.name}`, body, [
+      { label: "Install", value: "install", primary: true },
+      { label: "Change folder…", value: "folder" },
+      { label: "Cancel", value: null },
+    ]);
+    if (choice === "folder") {
+      try {
+        const root = await invoke("choose_install_root");
+        if (root) info = await invoke("install_info", { id });
+      } catch (e) {
+        setStatus(`Couldn't change the install folder: ${e}`, true);
+      }
+      continue;
+    }
+    if (choice === "install") runInstall(id, info.plan.name, image);
+    return;
+  }
+}
+
+async function runInstall(id, name, image) {
+  installs.set(id, { name, image, state: "running", progress: null, error: null });
+  updateInstallViews(id);
+  try {
+    const game = await invoke("install_game", { id });
+    installs.set(id, { ...installs.get(id), state: "done" });
+    installed = await invoke("installed_games");
+    setStatus(`${game.name} is installed.`);
+  } catch (e) {
+    const cancelled = String(e) === "cancelled";
+    installs.set(id, { ...installs.get(id), state: cancelled ? "cancelled" : "failed", error: cancelled ? null : String(e) });
+  }
+  updateInstallViews(id, true);
+}
+
+/** Refresh whatever shows install state, cheaply (progress events are frequent). */
+function updateInstallViews(id, full = false) {
+  const running = [...installs.values()].filter((j) => j.state === "running").length;
+  $("dl-count").textContent = running ? `(${running})` : "";
+  if (view === "downloads") renderDownloads();
+  else if (view === "library") {
+    if (full) return renderLibrary();
+    const badge = document.querySelector(`[data-badge="${id}"]`);
+    if (badge) badge.textContent = badgeText(id);
+    else renderLibrary();
+  } else if (view === "product" && currentProduct?.id === id) {
+    const box = document.querySelector(".buybox");
+    if (box) box.replaceWith(buyBox(currentProduct));
+  } else if (view === "installed" && full) loadInstalled();
+}
+
+listen("install-progress", ({ payload }) => {
+  const job = installs.get(payload.id);
+  if (!job) return;
+  job.progress = payload;
+  updateInstallViews(payload.id);
+});
+
+function progressBar(p) {
+  const bar = el("div", { className: "progress" }, el("div", { className: "fill" }));
+  bar.firstChild.style.width = `${p ? pct(p) : 0}%`;
+  return bar;
+}
+
+function progressText(p) {
+  if (!p) return "Starting…";
+  return `${pct(p)}% · ${gib(p.done)} of ${gib(p.total)} · ${p.files_done}/${p.files_total} files`;
+}
+
+function renderDownloads() {
+  const jobs = [...installs.entries()].reverse();
+  $("count").textContent = "";
+  $("downloads").replaceChildren(
+    ...jobs.map(([id, job]) => {
+      const thumb = el("div", { className: "thumb" });
+      if (job.image) thumb.style.backgroundImage = `url("${job.image}")`;
+      const actions = el("div", { className: "actions" });
+      let line;
+      if (job.state === "running") {
+        line = progressText(job.progress);
+        const cancel = el("button", { className: "btn ghost", textContent: "Cancel" });
+        cancel.addEventListener("click", () => invoke("cancel_install", { id }));
+        actions.append(cancel);
+      } else if (job.state === "done") {
+        line = "Installed";
+        const play = el("button", { className: "btn", textContent: "Play", disabled: !userId });
+        play.addEventListener("click", () => {
+          const g = installed.find((x) => x.id === id);
+          switchView("installed");
+          if (g) playGame(g);
+        });
+        actions.append(play);
+      } else {
+        line = job.state === "cancelled" ? "Cancelled — finished files are kept, so resuming continues from here" : `Failed: ${job.error}`;
+        const retry = el("button", { className: "btn", textContent: "Resume" });
+        retry.addEventListener("click", () => runInstall(id, job.name, job.image));
+        actions.append(retry);
+      }
+      return el(
+        "div",
+        { className: "row" },
+        thumb,
+        el(
+          "div",
+          { className: "info" },
+          el("div", { className: "name", textContent: job.name }),
+          job.state === "running" ? progressBar(job.progress) : el("div"),
+          el("div", { className: `sync ${job.state === "failed" ? "error" : job.state === "done" ? "ok" : ""}`, textContent: line })
+        ),
+        actions
+      );
+    })
+  );
+  setStatus(jobs.length ? "" : "No downloads. Install a game from its page in Owned games.");
+}
+
+function uninstallButton(g, disabled) {
+  const b = el("button", { className: "btn ghost danger", textContent: "Uninstall", disabled });
+  b.addEventListener("click", async () => {
+    const ok = await showModal(
+      `Uninstall ${g.name}?`,
+      [
+        el("p", {}, "This deletes ", el("code", { textContent: g.path }), "."),
+        el("p", { className: "muted", textContent: "Its Proton prefix, and so any local saves, are kept." }),
+      ],
+      [
+        { label: "Uninstall", value: true, primary: true },
+        { label: "Cancel", value: null },
+      ]
+    );
+    if (!ok) return;
+    try {
+      await invoke("uninstall_game", { id: g.id });
+      installs.delete(g.id);
+      syncStatus.delete(g.id);
+      await loadInstalled();
+      setStatus(`${g.name} was uninstalled.`);
+    } catch (e) {
+      setGameStatus(g.id, `Couldn't uninstall: ${e}`, "error");
+    }
+  });
+  return b;
+}
+
 // ---------- Owned games ----------
+
+const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+/** Games without a date sort last either way. */
+const byDate = (dir) => (a, b) => {
+  if (!a.release_date || !b.release_date) return (a.release_date ? -1 : 0) + (b.release_date ? 1 : 0) || byTitle(a, b);
+  return dir * a.release_date.localeCompare(b.release_date) || byTitle(a, b);
+};
+const isInstalled = (id) => installed.some((g) => g.id === id);
+const LIBRARY_SORTS = {
+  title: byTitle,
+  title_desc: (a, b) => byTitle(b, a),
+  purchased: (a, b) => a.purchase_order - b.purchase_order,
+  purchased_old: (a, b) => b.purchase_order - a.purchase_order,
+  released: byDate(-1),
+  released_old: byDate(1),
+  rating: (a, b) => b.rating - a.rating || byTitle(a, b),
+  genre: (a, b) => (a.category || "~").localeCompare(b.category || "~") || byTitle(a, b),
+  installed: (a, b) => isInstalled(b.id) - isInstalled(a.id) || byTitle(a, b),
+};
+
+/** Status text on a library card: installed, or install progress. */
+function badgeText(id) {
+  const job = installs.get(id);
+  if (job?.state === "running") return job.progress?.total ? `${pct(job.progress)}%` : "Starting…";
+  if (isInstalled(id)) return "Installed";
+  return "";
+}
+
+function pct(p) {
+  return p.total ? Math.floor((p.done * 100) / p.total) : 100;
+}
 
 function renderLibrary() {
   const q = query();
-  const shown = q ? games.filter((g) => g.title.toLowerCase().includes(q)) : games;
+  const filtered = q ? games.filter((g) => g.title.toLowerCase().includes(q)) : games;
+  const shown = [...filtered].sort(LIBRARY_SORTS[librarySort] ?? byTitle);
   $("count").textContent = games.length ? `(${games.length})` : "";
 
   $("grid").replaceChildren(
     ...shown.map((g) => {
       const cover = el("div", { className: "cover" });
       if (g.image) cover.style.backgroundImage = `url("${g.image}")`;
+      const badge = badgeText(g.id);
+      if (badge) cover.append(el("span", { className: `badge ${isInstalled(g.id) ? "ok" : ""}`, textContent: badge, dataset: { badge: g.id } }));
       const card = el(
         "button",
         { className: "card", title: g.title },
@@ -142,7 +364,7 @@ async function loadLibrary() {
   if (!userId) return;
   setStatus("Loading library…");
   try {
-    games = await invoke("library");
+    [games, installed] = await Promise.all([invoke("library"), invoke("installed_games").catch(() => installed)]);
     setStatus(games.length ? "" : "Your library is empty.");
   } catch (e) {
     setStatus(`Couldn't load library: ${e}`, true);
@@ -247,7 +469,14 @@ function renderInstalled() {
           el("div", { className: "path", textContent: g.path }),
           el("div", { className: `sync ${st.cls}`, textContent: st.text })
         ),
-        el("div", { className: "actions" }, ...(runners?.linux ? runnerControls(g, isBusy) : []), play, sync)
+        el(
+          "div",
+          { className: "actions" },
+          ...(runners?.linux ? runnerControls(g, isBusy) : []),
+          play,
+          sync,
+          ...(g.managed ? [uninstallButton(g, isBusy)] : [])
+        )
       );
     })
   );
@@ -472,6 +701,8 @@ async function loadStore(reset) {
 
 let prevView = "library";
 let productSeq = 0;
+/** The product shown on the product page, to redraw its buy box. */
+let currentProduct = null;
 const OS_NAMES = { windows: "Windows", osx: "macOS", linux: "Linux" };
 
 function goBack() {
@@ -513,7 +744,10 @@ async function openProduct(id) {
   }
   try {
     const p = await invoke("store_product", { id });
-    if (seq === productSeq) $("product").replaceChildren(...productPage(p));
+    if (seq === productSeq) {
+      currentProduct = p;
+      $("product").replaceChildren(...productPage(p));
+    }
   } catch (e) {
     if (seq === productSeq) {
       $("product").replaceChildren(backButton(), el("div", { className: "status error", textContent: `Couldn't load this game: ${e}` }));
@@ -643,10 +877,20 @@ function buyBox(p) {
     });
     box.append(el("div", { className: "owned", textContent: "Installed" }), play);
   } else if (owned) {
-    box.append(
-      el("div", { className: "owned", textContent: "In your library" }),
-      el("p", { className: "muted", textContent: "Installing from galaxy-rs is coming soon." })
-    );
+    box.append(el("div", { className: "owned", textContent: "In your library" }));
+    const job = installs.get(p.id);
+    if (job?.state === "running") {
+      const cancel = el("button", { className: "btn big ghost", textContent: "Cancel install" });
+      cancel.addEventListener("click", () => invoke("cancel_install", { id: p.id }));
+      box.append(progressBar(job.progress), el("p", { className: "muted", textContent: progressText(job.progress) }), cancel);
+    } else {
+      const lib = games.find((g) => g.id === p.id);
+      const label = job && job.state !== "done" ? "Resume install" : "Install";
+      const install = el("button", { className: "btn big", textContent: label, disabled: !userId });
+      install.addEventListener("click", () => startInstall(p.id, p.title, lib?.image ?? ""));
+      box.append(install);
+      if (job?.state === "failed") box.append(el("p", { className: "error-text", textContent: job.error }));
+    }
   } else {
     if (item) box.append(el("div", { className: "price-row big" }, ...priceNodes(item)));
     if (p.store_link && (p.available_for_sale || item?.coming_soon)) {
@@ -688,13 +932,16 @@ function details(p) {
 
 // ---------- Views ----------
 
-const TITLES = { store: "Store", library: "Owned games", installed: "Installed" };
+const TITLES = { store: "Store", library: "Owned games", installed: "Installed", downloads: "Downloads" };
 
 function render() {
   $("store").hidden = view !== "store";
   $("grid").hidden = view !== "library";
   $("installed").hidden = view !== "installed";
+  $("downloads").hidden = view !== "downloads";
   $("product").hidden = view !== "product";
+  $("lib-sort").hidden = view !== "library";
+  $("search").hidden = view === "downloads";
   $("toolbar").hidden = view === "product";
   $("store-sorts").hidden = view !== "store";
   $("add-btn").hidden = view !== "installed";
@@ -702,6 +949,7 @@ function render() {
   if (view === "store") renderStore();
   else if (view === "library") renderLibrary();
   else if (view === "installed") renderInstalled();
+  else if (view === "downloads") renderDownloads();
   else setStatus("");
 }
 
@@ -759,6 +1007,16 @@ $("auth-btn").addEventListener("click", onAuthClick);
 $("refresh-btn").addEventListener("click", refresh);
 $("add-btn").addEventListener("click", addInstall);
 $("search").addEventListener("input", onSearch);
+$("lib-sort").value = LIBRARY_SORTS[librarySort] ? librarySort : "title";
+$("lib-sort").addEventListener("change", () => {
+  librarySort = $("lib-sort").value;
+  try {
+    localStorage.setItem("librarySort", librarySort);
+  } catch {
+    // Not remembered; still applied.
+  }
+  renderLibrary();
+});
 $("more-btn").addEventListener("click", () => loadStore(false));
 document.querySelectorAll("#store-sorts button").forEach((b) =>
   b.addEventListener("click", () => {
