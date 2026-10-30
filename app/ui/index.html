@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>galaxy-rs</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">galaxy<span>-rs</span></div>
+    <nav>
+      <button class="nav-item active" data-view="library">Owned games</button>
+      <button class="nav-item" disabled title="Coming later">Installed</button>
+      <button class="nav-item" disabled title="Coming later">Downloads</button>
+    </nav>
+    <div class="account">
+      <span id="user-label">Not logged in</span>
+      <button id="auth-btn" class="btn">Log in</button>
+    </div>
+  </aside>
+
+  <main>
+    <header class="toolbar">
+      <h1>Owned games <span id="count" class="muted"></span></h1>
+      <input id="search" type="search" placeholder="Search library" autocomplete="off">
+      <button id="refresh-btn" class="btn ghost" title="Refresh">&#x21bb;</button>
+    </header>
+
+    <section id="status" class="status"></section>
+    <section id="grid" class="grid"></section>
+  </main>
+
+  <script src="main.js"></script>
+</body>
+</html>

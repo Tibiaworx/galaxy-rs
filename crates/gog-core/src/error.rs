@@ -1,0 +1,38 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("GOG API returned {status}: {body}")]
+    Api { status: u16, body: String },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("no login code found in {0}")]
+    MissingCode(String),
+
+    #[error("not logged in")]
+    NotLoggedIn,
+
+    #[error("could not determine a config directory for this platform")]
+    NoConfigDir,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Turn a non-2xx response into `Error::Api` with the body attached.
+pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        Ok(resp)
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        Err(Error::Api { status: status.as_u16(), body })
+    }
+}

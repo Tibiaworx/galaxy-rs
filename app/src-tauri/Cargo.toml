@@ -1,0 +1,14 @@
+[package]
+name = "galaxy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+gog-core.workspace = true
+serde.workspace = true
+tauri = { version = "2", features = [] }
+tokio = { workspace = true, features = ["sync"] }
