@@ -1,5 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -45,6 +47,28 @@ enum Command {
         /// Only show what would be downloaded.
         #[arg(long)]
         dry_run: bool,
+        /// Install this build id or version instead of the newest.
+        #[arg(long)]
+        build: Option<String>,
+    },
+    /// List installed games with updates available.
+    Updates,
+    /// Update a game galaxy-rs installed (downloads only what changed).
+    Update { id: u64 },
+    /// Check a galaxy-rs install's files against its build.
+    Verify { id: u64 },
+    /// Add an installed game to Steam as a non-Steam game (Steam must be closed).
+    /// Steam then starts it through galaxy-rs, which syncs GOG cloud saves
+    /// before and after playing.
+    SteamAdd {
+        id: u64,
+        /// Command that plays a game, given the id after it
+        /// (default: the galaxy-rs app with `--play`, else this CLI with `play`).
+        #[arg(long, num_args = 1.., allow_hyphen_values = true)]
+        launcher: Option<Vec<String>>,
+        /// Write to this Steam `userdata/<account>/config` folder instead (for testing).
+        #[arg(long, hide = true)]
+        config_dir: Option<PathBuf>,
     },
     /// Delete a game installed by galaxy-rs (its Proton prefix and saves are kept).
     Uninstall { id: u64 },
@@ -140,7 +164,37 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Library { json, sort } => library(json, sort).await,
-        Command::Install { id, dir, lang, dry_run } => install(id, dir, &lang, dry_run).await,
+        Command::Install { id, dir, lang, dry_run, build } => install(id, dir, &lang, dry_run, build).await,
+        Command::Updates => {
+            let http = gog_core::http_client();
+            let mut any = false;
+            for g in installed::installed_games().await? {
+                if let Some(u) = gog_core::install::check_update(&http, &g).await? {
+                    println!("{:>12}  {}  {} -> {}", g.id, g.name, u.current_version, u.new_version);
+                    any = true;
+                }
+            }
+            if !any {
+                println!("Everything is up to date.");
+            }
+            Ok(())
+        }
+        Command::Update { id } => update(id).await,
+        Command::SteamAdd { id, launcher, config_dir } => steam_add(id, launcher, config_dir).await,
+        Command::Verify { id } => {
+            let game = installed_game(id).await?;
+            let owned = session().await?.library().await?.into_iter().map(|g| g.id).collect();
+            let bad = gog_core::install::verify(&gog_core::http_client(), &game, &owned).await?;
+            if bad.is_empty() {
+                println!("All files of {} are intact.", game.name);
+            } else {
+                for f in &bad {
+                    println!("  differs: {f}");
+                }
+                bail!("{} file(s) missing or changed; run `galaxy-rs install {id}` to repair", bad.len());
+            }
+            Ok(())
+        }
         Command::Uninstall { id } => {
             let game = installed_game(id).await?;
             gog_core::install::uninstall(&game).await?;
@@ -269,14 +323,107 @@ fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-async fn install(id: u64, dir: Option<PathBuf>, lang: &str, dry_run: bool) -> Result<()> {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+/// Token source, Ctrl-C cancel flag and progress printer for downloads.
+fn download_tools(
+    session: Session,
+) -> (gog_core::install::TokenSource, Arc<AtomicBool>, impl Fn(gog_core::install::Progress) + Send + Sync + 'static) {
+    let session = Arc::new(tokio::sync::Mutex::new(session));
+    let token: gog_core::install::TokenSource = Arc::new(move || {
+        let session = session.clone();
+        Box::pin(async move { session.lock().await.access_token().await })
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let progress = |p: gog_core::install::Progress| {
+        let pct = if p.total > 0 { p.done as f64 * 100.0 / p.total as f64 } else { 100.0 };
+        print!("\r  {pct:5.1}%  {} / {}  ({}/{} files)   ", gib(p.done), gib(p.total), p.files_done, p.files_total);
+        let _ = io::stdout().flush();
+    };
+    (token, cancel, progress)
+}
 
+/// How Steam should start games: the desktop app's play mode if it's
+/// installed (it can ask about save conflicts), else this CLI.
+fn default_launcher() -> Result<Vec<String>> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        return Ok(vec![appimage.to_string_lossy().into_owned(), "--play".into()]);
+    }
+    for app in ["/usr/bin/galaxy-app", "/usr/local/bin/galaxy-app"] {
+        if std::path::Path::new(app).is_file() {
+            return Ok(vec![app.into(), "--play".into()]);
+        }
+    }
+    Ok(vec![std::env::current_exe()?.to_string_lossy().into_owned(), "play".into()])
+}
+
+async fn steam_add(id: u64, launcher: Option<Vec<String>>, config_dir: Option<PathBuf>) -> Result<()> {
+    use gog_core::steam;
+
+    let game = installed_game(id).await?;
+    let launcher = match launcher {
+        Some(l) => l,
+        None => default_launcher()?,
+    };
+    let http = gog_core::http_client();
+    let image = match Session::load().await? {
+        Some(mut s) => s.library().await.ok().and_then(|l| l.into_iter().find(|g| g.id == id)).map(|g| g.image),
+        None => None,
+    };
+    let product = catalog::product(&http, id).await.ok();
+    let art = steam::artwork(
+        image.as_deref(),
+        product.as_ref().and_then(|p| p.background.clone()),
+        product.and_then(|p| p.logo),
+    );
+    let added = match config_dir {
+        Some(dir) => steam::add_shortcut_in(&[dir], &http, &game, &launcher, &art).await?,
+        None => steam::add_shortcut(&http, &game, &launcher, &art).await?,
+    };
+    println!("Added {} to Steam (shortcut {}).", game.name, added.appid);
+    println!("  launch script: {}", added.script.display());
+    for f in &added.files {
+        println!("  {}", f.display());
+    }
+    println!("Start Steam: it's in your library under Non-Steam games.");
+    Ok(())
+}
+
+async fn update(id: u64) -> Result<()> {
+    let game = installed_game(id).await?;
+    let http = gog_core::http_client();
+    let Some(info) = gog_core::install::check_update(&http, &game).await? else {
+        println!("{} is up to date (or wasn't installed by galaxy-rs).", game.name);
+        return Ok(());
+    };
+    println!("Updating {} from {} to {}...", game.name, info.current_version, info.new_version);
+    let mut session = session().await?;
+    let owned = session.library().await?.into_iter().map(|g| g.id).collect();
+    let (token, cancel, progress) = download_tools(session);
+    let result = gog_core::install::update(&http, &game, &owned, token, progress, cancel).await;
+    println!();
+    match result {
+        Ok(_) => {
+            println!("{} is now on {}.", game.name, info.new_version);
+            Ok(())
+        }
+        Err(gog_core::Error::Cancelled) => bail!("cancelled; run the same command again to resume"),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn install(id: u64, dir: Option<PathBuf>, lang: &str, dry_run: bool, build: Option<String>) -> Result<()> {
     let mut session = session().await?;
     let owned = session.library().await?.into_iter().map(|g| g.id).collect();
     let http = gog_core::http_client();
-    let plan = gog_core::install::plan(&http, id, &owned, lang).await?;
+    let plan = match &build {
+        Some(b) => gog_core::install::plan_for_build(&http, id, b, &owned, lang).await?,
+        None => gog_core::install::plan(&http, id, &owned, lang).await?,
+    };
     let root = match dir {
         Some(d) => d,
         None => gog_core::install::install_root().await?,
@@ -296,32 +443,9 @@ async fn install(id: u64, dir: Option<PathBuf>, lang: &str, dry_run: bool) -> Re
         return Ok(());
     }
 
-    let session = Arc::new(tokio::sync::Mutex::new(session));
-    let token: gog_core::install::TokenSource = Arc::new(move || {
-        let session = session.clone();
-        Box::pin(async move { session.lock().await.access_token().await })
-    });
-    let cancel = Arc::new(AtomicBool::new(false));
-    let c = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
+    let (token, cancel, progress) = download_tools(session);
     let started = std::time::Instant::now();
-    let result = gog_core::install::install(
-        &http,
-        &plan,
-        &root,
-        token,
-        |p| {
-            let pct = if p.total > 0 { p.done as f64 * 100.0 / p.total as f64 } else { 100.0 };
-            print!("\r  {pct:5.1}%  {} / {}  ({}/{} files)   ", gib(p.done), gib(p.total), p.files_done, p.files_total);
-            let _ = io::stdout().flush();
-        },
-        cancel,
-    )
-    .await;
+    let result = gog_core::install::install(&http, &plan, &root, token, progress, cancel).await;
     println!();
     match result {
         Ok(game) => {

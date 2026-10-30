@@ -171,16 +171,27 @@ impl Resolved {
                     .env("STEAM_COMPAT_LIBRARY_PATHS", install_dir)
                     .env("STORE", "gog")
                     .env_remove("WINEPREFIX");
+                // Started from a Steam shortcut (e.g. Game Mode on the Deck):
+                // gamescope finds the game's window by Steam's SteamGameId, so
+                // it must be passed through untouched. protonfixes read
+                // SteamAppId first, so that alone carries the game's id.
+                let from_steam = std::env::var("SteamGameId").is_ok_and(|v| !v.is_empty() && v != "0");
+                let mut ids = |app: &str| {
+                    c.env("SteamAppId", app);
+                    if !from_steam {
+                        c.env("SteamGameId", app);
+                    }
+                };
                 match game_ids(umu_id.as_deref(), *product_id) {
                     GameIds::Steam(app) => {
-                        c.env("SteamAppId", &app).env("SteamGameId", &app).env("STEAM_COMPAT_APP_ID", &app);
+                        ids(&app);
+                        c.env("STEAM_COMPAT_APP_ID", &app);
                     }
                     GameIds::Umu(id) => {
-                        c.env("UMU_ID", id).env("SteamAppId", "0").env("SteamGameId", "0");
+                        ids("0");
+                        c.env("UMU_ID", id);
                     }
-                    GameIds::None => {
-                        c.env("SteamAppId", "0").env("SteamGameId", "0");
-                    }
+                    GameIds::None => ids("0"),
                 }
                 c
             }

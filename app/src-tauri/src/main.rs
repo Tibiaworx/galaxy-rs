@@ -26,8 +26,11 @@ struct AppState {
     region: Mutex<Option<Region>>,
     /// Owned product ids from the last library load (to include owned DLC in installs).
     owned: StdMutex<HashSet<u64>>,
-    /// Running installs, with the flag that cancels each one.
+    /// Running installs and updates, with the flag that cancels each one.
     installs: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// `--play <id>`: the app was started (e.g. by a Steam shortcut) just to
+    /// sync, play and sync one game, then quit.
+    play_request: Option<u64>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -181,15 +184,7 @@ async fn install_game(id: u64, app: AppHandle, state: State<'_, AppState>) -> Cm
     let result = async {
         let plan = plan_install(id, &state).await?;
         let root = install::install_root().await.map_err(err)?;
-        let handle = app.clone();
-        let token: TokenSource = Arc::new(move || {
-            let app = handle.clone();
-            Box::pin(async move {
-                let state = app.state::<AppState>();
-                let mut guard = state.session.lock().await;
-                guard.as_mut().ok_or(gog_core::Error::NotLoggedIn)?.access_token().await
-            })
-        });
+        let token = token_source(&app);
         let emitter = app.clone();
         let progress = move |progress: Progress| {
             let _ = emitter.emit("install-progress", InstallEvent { id, progress });
@@ -208,6 +203,130 @@ fn cancel_install(id: u64, state: State<'_, AppState>) {
     if let Some(flag) = state.installs.lock().unwrap().get(&id) {
         flag.store(true, Ordering::Relaxed);
     }
+}
+
+/// Token source for long downloads; asks the shared session each time.
+fn token_source(app: &AppHandle) -> TokenSource {
+    let handle = app.clone();
+    Arc::new(move || {
+        let app = handle.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            let mut guard = state.session.lock().await;
+            guard.as_mut().ok_or(gog_core::Error::NotLoggedIn)?.access_token().await
+        })
+    })
+}
+
+/// Games galaxy-rs installed that have a newer build.
+#[tauri::command]
+async fn check_updates() -> CmdResult<Vec<install::UpdateInfo>> {
+    let http = gog_core::http_client();
+    let mut updates = Vec::new();
+    for game in installed::installed_games().await.map_err(err)?.iter().filter(|g| g.managed) {
+        // One game's failure (e.g. delisted) shouldn't hide the others.
+        if let Ok(Some(u)) = install::check_update(&http, game).await {
+            updates.push(u);
+        }
+    }
+    Ok(updates)
+}
+
+/// Update a game to its newest build. Progress arrives as `install-progress`
+/// events, and `cancel_install` cancels it.
+#[tauri::command]
+async fn update_game(id: u64, app: AppHandle, state: State<'_, AppState>) -> CmdResult<InstalledGame> {
+    let game = find_game(id).await?;
+    if state.running.lock().unwrap().contains(&id) {
+        return Err(format!("{} is running", game.name));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut installs = state.installs.lock().unwrap();
+        if installs.contains_key(&id) {
+            return Err("already downloading".into());
+        }
+        installs.insert(id, cancel.clone());
+    }
+    let owned = state.owned.lock().unwrap().clone();
+    let emitter = app.clone();
+    let progress = move |progress: Progress| {
+        let _ = emitter.emit("install-progress", InstallEvent { id, progress });
+    };
+    let result = install::update(&gog_core::http_client(), &game, &owned, token_source(&app), progress, cancel)
+        .await
+        .map_err(err);
+    state.installs.lock().unwrap().remove(&id);
+    result
+}
+
+/// The command Steam should run to play a game: this AppImage or binary in
+/// play mode (the id is added after it).
+fn play_launcher() -> CmdResult<Vec<String>> {
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(a) => PathBuf::from(a),
+        None => std::env::current_exe().map_err(err)?,
+    };
+    Ok(vec![exe.to_string_lossy().into_owned(), "--play".into()])
+}
+
+#[derive(Serialize)]
+struct SteamAdded {
+    #[serde(flatten)]
+    shortcut: gog_core::steam::AddedShortcut,
+    /// Steam was restarted to pick the game up.
+    restarted: bool,
+}
+
+/// Add an installed game to Steam as a non-Steam game. Steam only reads its
+/// shortcuts when it starts: if it's running, this fails with
+/// "steam-running" unless `restart_steam`, in which case Steam is closed,
+/// the game added, and Steam started again.
+#[tauri::command]
+async fn add_to_steam(id: u64, restart_steam: bool, state: State<'_, AppState>) -> CmdResult<SteamAdded> {
+    use gog_core::steam;
+
+    let game = find_game(id).await?;
+    let restarted = steam::steam_running();
+    if restarted {
+        if !restart_steam {
+            return Err("steam-running".into());
+        }
+        if !steam::shutdown_steam(std::time::Duration::from_secs(45)).await.map_err(err)? {
+            return Err("Steam didn't close. Exit it from its menu (Steam > Exit) and try again.".into());
+        }
+    }
+    let http = gog_core::http_client();
+    let image = {
+        let mut guard = state.session.lock().await;
+        match guard.as_mut() {
+            Some(s) => s.library().await.ok().and_then(|l| l.into_iter().find(|g| g.id == id)).map(|g| g.image),
+            None => None,
+        }
+    };
+    let product = catalog::product(&http, id).await.ok();
+    let art = gog_core::steam::artwork(
+        image.as_deref(),
+        product.as_ref().and_then(|p| p.background.clone()),
+        product.and_then(|p| p.logo),
+    );
+    let result = steam::add_shortcut(&http, &game, &play_launcher()?, &art).await.map_err(err);
+    if restarted {
+        // Bring Steam back even if adding failed.
+        let _ = steam::start_steam();
+    }
+    Ok(SteamAdded { shortcut: result?, restarted })
+}
+
+/// The game id from `--play`, if the app was started in play mode.
+#[tauri::command]
+fn launch_request(state: State<'_, AppState>) -> Option<u64> {
+    state.play_request
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 /// Delete a game galaxy-rs installed (its prefix and saves are kept).
@@ -382,11 +501,28 @@ fn open_external(url: String, app: AppHandle) -> CmdResult<()> {
     app.opener().open_url(parsed.as_str(), None::<&str>).map_err(err)
 }
 
+/// `--play <id>` from the command line (how Steam shortcuts start games).
+fn play_arg() -> Option<u64> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--play")?;
+    args.get(i + 1)?.parse().ok()
+}
+
 fn main() {
+    let play_request = play_arg();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState::default())
+        .manage(AppState { play_request, ..Default::default() })
+        .setup(move |app| {
+            if play_request.is_some() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_size(tauri::LogicalSize::new(720.0, 420.0));
+                    let _ = win.center();
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             session_status,
             login,
@@ -403,6 +539,11 @@ fn main() {
             install_game,
             cancel_install,
             uninstall_game,
+            check_updates,
+            update_game,
+            add_to_steam,
+            launch_request,
+            quit,
             set_runner,
             open_winecfg,
             store_catalog,

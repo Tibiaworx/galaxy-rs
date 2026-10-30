@@ -13,6 +13,7 @@ pub mod launch;
 pub mod library;
 pub mod proton;
 pub mod saves;
+pub mod steam;
 pub mod store;
 
 use std::collections::HashMap;

@@ -50,6 +50,9 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("Steam is running. Close Steam completely (Steam menu > Exit), then try again.")]
+    SteamRunning,
+
     #[error("download of chunk {0} failed or was corrupt")]
     Corrupt(String),
 

@@ -21,7 +21,8 @@ equally well on **Linux** and Windows.
 | Cloud saves, synced before launch and after exit like Galaxy | ✅ Working |
 | Launch games (waits for launcher + child processes) | ✅ Windows; Linux via Proton (or Wine) |
 | Download / install / uninstall games (v2 depots, resumable, owned DLC) | ✅ Working |
-| Update installed games | 📋 Planned |
+| Update installed games (only changed files), verify, install older builds | ✅ Working |
+| Add games to Steam (Steam Deck), syncing GOG cloud saves around play | ✅ Working |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
 
@@ -38,6 +39,7 @@ galaxy-rs/
 │   │   ├── content.rs Build manifests → each game's own client id/secret
 │   │   ├── install.rs Download + install games from v2 depots
 │   │   ├── proton.rs  Finds Proton, per-game runner and prefix
+│   │   ├── steam.rs   Non-Steam shortcuts (shortcuts.vdf) + artwork
 │   │   ├── saves/     Cloud saves: locations, cloud storage API, sync engine
 │   │   ├── launch.rs  Starts a game and waits until it has really exited
 │   │   └── store.rs   Login, sync state and backups in the config dir
@@ -124,8 +126,36 @@ In the app: open a game from **Owned games** and press **Install**. Progress sho
 game page, its library cover and in **Downloads**. Once it's installed, choose the Proton
 version on the **Installed** tab and press **Play**.
 
-Not done yet: updating installed games, redistributables (DirectX/VC++ installers; Proton
+**Updates.** The **Installed** tab checks galaxy-rs installs for a newer public build and
+shows **Update**. An update compares the installed build's manifest with the new one:
+unchanged files are kept without being read, changed files are downloaded (or kept if an
+interrupted update already wrote them), and files the new build dropped are deleted. Only
+paths from the old manifest are ever deleted, so saves or mods in the folder are safe.
+`galaxy-rs verify ID` checks every file against the build, and `galaxy-rs install ID
+--build VERSION` installs an older build.
+
+Not done yet: redistributables (DirectX/VC++ installers; Proton
 covers most of these), and choosing the language.
+
+### Steam / Steam Deck
+
+**Manage… → Add to Steam** (or `galaxy-rs steam-add ID`) adds an installed game to Steam
+as a non-Steam game, with GOG's cover, banner and logo as its artwork. On a Steam Deck that
+puts it in Game Mode like any other game.
+
+- Steam runs a small launch script, `~/.local/share/galaxy-rs/steam/<id>.sh`, which starts
+  galaxy-rs in **play mode** (`galaxy-app --play <id>`, or the AppImage). Play mode shows a
+  small window that syncs GOG cloud saves, starts the game with Proton, and when the game
+  closes, syncs the saves back to GOG and quits. Save conflicts get the usual
+  *Use cloud / Use local* choice. You can tap it on the Deck.
+- Steam only reads its shortcuts when it starts. If Steam is running, galaxy-rs offers to
+  restart it: `steam -shutdown`, add the shortcut, start Steam again. A backup of
+  `shortcuts.vdf` is kept next to it (`shortcuts.vdf.galaxy-rs.bak`), and existing
+  shortcuts are left as they are. Adding the same game again updates its shortcut.
+- In Game Mode, gamescope finds the game's window by the `SteamGameId` Steam sets, so
+  galaxy-rs passes it through unchanged and gives Proton the game's id in `SteamAppId`.
+- On the Deck, use the AppImage and add games from Desktop Mode. If you move the AppImage,
+  add the game again so the script points to the new location.
 
 ### Proton (Linux)
 
@@ -180,6 +210,10 @@ galaxy-rs library --sort purchased|released|rating|title
 galaxy-rs install ID       # download + install (--dir ROOT, --lang de-DE, --dry-run); Ctrl-C, re-run to resume
 galaxy-rs uninstall ID     # delete a game galaxy-rs installed (prefix + saves kept)
 galaxy-rs install-dir [DIR]            # show / set where games are installed
+galaxy-rs updates          # installed games with a newer build
+galaxy-rs update ID        # update (downloads only what changed; Ctrl-C, re-run to resume)
+galaxy-rs verify ID        # check a galaxy-rs install's files
+galaxy-rs steam-add ID     # add to Steam as a non-Steam game (Steam must be closed)
 galaxy-rs installed        # installed games
 galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)
 galaxy-rs save-info ID     # save folders + files in the cloud

@@ -393,3 +393,27 @@ select.select { padding: 6px 8px; }
 }
 
 [hidden] { display: none !important; }
+
+/* Play mode (launched from a Steam shortcut) */
+body.play-mode .sidebar { display: none; }
+.play { flex: 1; display: flex; align-items: center; justify-content: center; gap: 32px; padding: 24px; }
+.play[hidden] { display: none; }
+.play-cover {
+  width: 220px;
+  aspect-ratio: 16 / 9;
+  flex-shrink: 0;
+  background: var(--panel) center / cover no-repeat;
+  border-radius: 8px;
+}
+.play-info { min-width: 0; max-width: 420px; }
+.play-info h1 { margin: 0 0 12px; font-size: 22px; }
+.play-status { color: var(--muted); min-height: 1.4em; overflow-wrap: anywhere; }
+.play-status.ok { color: #7fc98f; }
+.play-status.warn { color: #e5b65d; }
+.play-status.error { color: var(--danger); }
+.play-buttons { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+.play-buttons:empty { display: none; }
+@media (max-width: 560px) {
+  .play { flex-direction: column; text-align: center; }
+  .play-buttons { justify-content: center; }
+}

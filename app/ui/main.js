@@ -15,6 +15,8 @@ let runners = null;
 /** Installs started this session, by id: { name, image, state, progress, error }.
  *  state: "running" | "done" | "failed" | "cancelled". */
 const installs = new Map();
+/** Available updates by game id: { current_version, new_version }. */
+const updates = new Map();
 /** Owned-games sort order (see #lib-sort). */
 let librarySort = "title";
 try {
@@ -187,6 +189,23 @@ async function runInstall(id, name, image) {
   updateInstallViews(id, true);
 }
 
+async function runUpdate(game) {
+  const u = updates.get(game.id);
+  const image = coverFor(game.id);
+  installs.set(game.id, { name: game.name, image, state: "running", progress: null, error: null, kind: "update", version: u?.new_version });
+  updateInstallViews(game.id, true);
+  try {
+    await invoke("update_game", { id: game.id });
+    installs.set(game.id, { ...installs.get(game.id), state: "done" });
+    updates.delete(game.id);
+    setStatus(`${game.name} is updated${u ? ` to ${u.new_version}` : ""}.`);
+  } catch (e) {
+    const cancelled = String(e) === "cancelled";
+    installs.set(game.id, { ...installs.get(game.id), state: cancelled ? "cancelled" : "failed", error: cancelled ? null : String(e) });
+  }
+  updateInstallViews(game.id, true);
+}
+
 /** Refresh whatever shows install state, cheaply (progress events are frequent). */
 function updateInstallViews(id, full = false) {
   const running = [...installs.values()].filter((j) => j.state === "running").length;
@@ -236,7 +255,7 @@ function renderDownloads() {
         cancel.addEventListener("click", () => invoke("cancel_install", { id }));
         actions.append(cancel);
       } else if (job.state === "done") {
-        line = "Installed";
+        line = job.kind === "update" ? `Updated${job.version ? ` to ${job.version}` : ""}` : "Installed";
         const play = el("button", { className: "btn", textContent: "Play", disabled: !userId });
         play.addEventListener("click", () => {
           const g = installed.find((x) => x.id === id);
@@ -247,7 +266,11 @@ function renderDownloads() {
       } else {
         line = job.state === "cancelled" ? "Cancelled — finished files are kept, so resuming continues from here" : `Failed: ${job.error}`;
         const retry = el("button", { className: "btn", textContent: "Resume" });
-        retry.addEventListener("click", () => runInstall(id, job.name, job.image));
+        retry.addEventListener("click", () => {
+          const g = installed.find((x) => x.id === id);
+          if (job.kind === "update" && g) runUpdate(g);
+          else runInstall(id, job.name, job.image);
+        });
         actions.append(retry);
       }
       return el(
@@ -257,7 +280,7 @@ function renderDownloads() {
         el(
           "div",
           { className: "info" },
-          el("div", { className: "name", textContent: job.name }),
+          el("div", { className: "name", textContent: job.kind === "update" ? `${job.name} — update` : job.name }),
           job.state === "running" ? progressBar(job.progress) : el("div"),
           el("div", { className: `sync ${job.state === "failed" ? "error" : job.state === "done" ? "ok" : ""}`, textContent: line })
         ),
@@ -268,35 +291,98 @@ function renderDownloads() {
   setStatus(jobs.length ? "" : "No downloads. Install a game from its page in Owned games.");
 }
 
-function uninstallButton(g, disabled) {
-  const b = el("button", { className: "btn ghost danger", textContent: "Uninstall", disabled });
-  b.addEventListener("click", async () => {
-    const ok = await showModal(
-      `Uninstall ${g.name}?`,
-      [
-        el("p", {}, "This deletes ", el("code", { textContent: g.path }), "."),
-        el("p", { className: "muted", textContent: "Its Proton prefix, and so any local saves, are kept." }),
-      ],
-      [
-        { label: "Uninstall", value: true, primary: true },
-        { label: "Cancel", value: null },
-      ]
-    );
-    if (!ok) return;
-    try {
-      await invoke("uninstall_game", { id: g.id });
-      installs.delete(g.id);
-      syncStatus.delete(g.id);
-      await loadInstalled();
-      setStatus(`${g.name} was uninstalled.`);
-    } catch (e) {
-      setGameStatus(g.id, `Couldn't uninstall: ${e}`, "error");
-    }
-  });
-  return b;
+async function confirmUninstall(g) {
+  const ok = await showModal(
+    `Uninstall ${g.name}?`,
+    [
+      el("p", {}, "This deletes ", el("code", { textContent: g.path }), "."),
+      el("p", { className: "muted", textContent: "Its Proton prefix, and so any local saves, are kept." }),
+    ],
+    [
+      { label: "Uninstall", value: true, primary: true },
+      { label: "Cancel", value: null },
+    ]
+  );
+  if (!ok) return;
+  try {
+    await invoke("uninstall_game", { id: g.id });
+    installs.delete(g.id);
+    updates.delete(g.id);
+    syncStatus.delete(g.id);
+    await loadInstalled();
+    setStatus(`${g.name} was uninstalled.`);
+  } catch (e) {
+    setGameStatus(g.id, `Couldn't uninstall: ${e}`, "error");
+  }
 }
 
-// ---------- Owned games ----------
+/** Less common actions for an installed game. */
+async function manageGame(g) {
+  const linux = runners?.linux;
+  const buttons = [];
+  if (linux) buttons.push({ label: "Add to Steam", value: "steam", primary: true });
+  if (linux) buttons.push({ label: "Wine settings", value: "winecfg" });
+  if (g.managed) buttons.push({ label: "Uninstall", value: "uninstall" });
+  buttons.push({ label: "Close", value: null });
+  const body = [el("p", {}, el("code", { textContent: g.path }))];
+  if (linux) {
+    body.push(
+      el("p", {
+        className: "muted",
+        textContent:
+          "Add to Steam puts the game in your Steam library (and on a Steam Deck, in Game Mode). " +
+          "Steam starts it through galaxy-rs, which syncs your GOG cloud saves before and after you play.",
+      })
+    );
+  }
+  const choice = await showModal(g.name, body, buttons);
+  if (choice === "steam") addToSteam(g);
+  else if (choice === "winecfg") openWinecfg(g);
+  else if (choice === "uninstall") confirmUninstall(g);
+}
+
+async function addToSteam(g, restartSteam = false) {
+  setGameStatus(g.id, restartSteam ? "Restarting Steam to add the game…" : "Adding to Steam…");
+  try {
+    const added = await invoke("add_to_steam", { id: g.id, restartSteam });
+    setGameStatus(g.id, "Added to Steam", "ok");
+    await showModal(
+      `${g.name} is in Steam`,
+      [
+        el("p", {
+          textContent: added.restarted
+            ? "Steam was restarted and the game is in your library under Non-Steam games."
+            : "Start Steam: the game is in your library under Non-Steam games.",
+        }),
+        el("p", {
+          className: "muted",
+          textContent: "Playing it from Steam syncs your GOG cloud saves before the game starts and after it closes.",
+        }),
+      ],
+      [{ label: "OK", value: null, primary: true }]
+    );
+  } catch (e) {
+    if (String(e) === "steam-running") {
+      setGameStatus(g.id, "");
+      const ok = await showModal(
+        "Steam needs to restart",
+        [
+          el("p", { textContent: "Steam only picks up new non-Steam games when it starts." }),
+          el("p", { className: "muted", textContent: "galaxy-rs will close Steam, add the game and start Steam again." }),
+        ],
+        [
+          { label: "Restart Steam and add", value: true, primary: true },
+          { label: "Cancel", value: null },
+        ]
+      );
+      if (ok) addToSteam(g, true);
+      return;
+    }
+    setGameStatus(g.id, `Couldn't add to Steam: ${e}`, "error");
+  }
+}
+
+// ---------- Owned games ----------// ---------- Owned games ----------
 
 const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
 /** Games without a date sort last either way. */
@@ -406,10 +492,7 @@ function runnerControls(g, disabled) {
   );
   select.value = runnerValue(current);
   select.addEventListener("change", () => setRunner(g, runnerFromValue(select.value)));
-
-  const cfg = el("button", { className: "btn ghost", textContent: "Wine settings", title: "Open winecfg in this game's prefix", disabled });
-  cfg.addEventListener("click", () => openWinecfg(g));
-  return [select, cfg];
+  return [select];
 }
 
 async function setRunner(game, runner) {
@@ -457,6 +540,16 @@ function renderInstalled() {
       play.addEventListener("click", () => playGame(g));
       const sync = el("button", { className: "btn ghost", textContent: "Sync saves", disabled: isBusy || !userId || st.cloud === false });
       sync.addEventListener("click", () => syncGame(g));
+      const upd = updates.get(g.id);
+      const downloading = installs.get(g.id)?.state === "running";
+      const extra = [];
+      if (upd) {
+        const b = el("button", { className: "btn", textContent: downloading ? "Updating…" : "Update", disabled: isBusy || downloading || !userId });
+        b.addEventListener("click", () => runUpdate(g));
+        extra.push(b);
+      }
+      const manage = el("button", { className: "btn ghost", textContent: "Manage…", disabled: isBusy });
+      manage.addEventListener("click", () => manageGame(g));
 
       return el(
         "div",
@@ -467,16 +560,10 @@ function renderInstalled() {
           { className: "info" },
           el("div", { className: "name", textContent: g.name }),
           el("div", { className: "path", textContent: g.path }),
+          upd ? el("div", { className: "sync warn", textContent: `Update available: ${upd.current_version} → ${upd.new_version}` }) : "",
           el("div", { className: `sync ${st.cls}`, textContent: st.text })
         ),
-        el(
-          "div",
-          { className: "actions" },
-          ...(runners?.linux ? runnerControls(g, isBusy) : []),
-          play,
-          sync,
-          ...(g.managed ? [uninstallButton(g, isBusy)] : [])
-        )
+        el("div", { className: "actions" }, ...(runners?.linux ? runnerControls(g, isBusy) : []), ...extra, play, sync, manage)
       );
     })
   );
@@ -499,6 +586,17 @@ async function loadInstalled() {
     return;
   }
   render();
+  if (installed.some((g) => g.managed)) {
+    invoke("check_updates")
+      .then((list) => {
+        updates.clear();
+        for (const u of list) updates.set(u.id, u);
+        if (view === "installed") renderInstalled();
+      })
+      .catch(() => {
+        // Offline: just don't show updates.
+      });
+  }
   if (!userId) return;
   // Look up cloud-save support one game at a time (cheap, and keeps the UI responsive).
   for (const g of installed) {
@@ -939,10 +1037,11 @@ function render() {
   $("grid").hidden = view !== "library";
   $("installed").hidden = view !== "installed";
   $("downloads").hidden = view !== "downloads";
+  $("play").hidden = view !== "play";
   $("product").hidden = view !== "product";
   $("lib-sort").hidden = view !== "library";
   $("search").hidden = view === "downloads";
-  $("toolbar").hidden = view === "product";
+  $("toolbar").hidden = view === "product" || view === "play";
   $("store-sorts").hidden = view !== "store";
   $("add-btn").hidden = view !== "installed";
   $("view-title").textContent = TITLES[view] ?? "";
@@ -1037,6 +1136,97 @@ document.addEventListener("keydown", (e) => {
 });
 document.querySelectorAll(".nav-item[data-view]").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 
+// ---------- Play mode (started by a Steam shortcut: galaxy-app --play <id>) ----------
+
+/** Sync, play, sync one game, then quit, so Steam sees the game end. */
+async function playMode(id) {
+  document.body.classList.add("play-mode");
+  view = "play";
+  render();
+  const screen = $("play");
+  const status = el("div", { className: "play-status", textContent: "Starting…" });
+  const buttons = el("div", { className: "play-buttons" });
+  const show = (game) => {
+    const cover = el("div", { className: "play-cover" });
+    const img = game && coverFor(game.id);
+    if (img) cover.style.backgroundImage = `url("${img}")`;
+    screen.replaceChildren(cover, el("div", { className: "play-info" }, el("h1", { textContent: game?.name ?? "galaxy-rs" }), status, buttons));
+  };
+  const quitButton = (label = "Quit") => {
+    const b = el("button", { className: "btn big", textContent: label });
+    b.addEventListener("click", () => invoke("quit"));
+    return b;
+  };
+
+  try {
+    installed = await invoke("installed_games");
+  } catch (e) {
+    installed = [];
+  }
+  const game = installed.find((g) => g.id === id);
+  show(game);
+  if (!game) {
+    status.textContent = `Game ${id} isn't installed any more. Add it to Steam again from galaxy-rs.`;
+    buttons.replaceChildren(quitButton());
+    return;
+  }
+  try {
+    games = userId ? await invoke("library") : [];
+    show(game);
+  } catch {
+    // Only for the cover; offline is fine.
+  }
+
+  if (!userId) {
+    // Saves can't sync without a login; offer to log in once.
+    status.textContent = "Log in to GOG to sync your cloud saves.";
+    const login = el("button", { className: "btn big", textContent: "Log in" });
+    const skip = el("button", { className: "btn big ghost", textContent: "Play without syncing" });
+    const choice = await new Promise((resolve) => {
+      login.addEventListener("click", () => resolve("login"));
+      skip.addEventListener("click", () => resolve("skip"));
+      buttons.replaceChildren(login, skip, quitButton("Cancel"));
+    });
+    buttons.replaceChildren();
+    if (choice === "login") {
+      try {
+        setUser(await invoke("login"));
+      } catch (e) {
+        status.textContent = `Login failed: ${e}`;
+      }
+    }
+  }
+
+  // playGame reports progress through setGameStatus; mirror it here.
+  const mirror = setInterval(() => {
+    const st = syncStatus.get(id);
+    if (st?.text) {
+      status.textContent = st.text;
+      status.className = `play-status ${st.cls}`;
+    }
+  }, 200);
+  if (userId) {
+    await playGame(game);
+  } else {
+    setGameStatus(id, "Playing…", "ok");
+    try {
+      await invoke("play_game", { id });
+    } catch (e) {
+      setGameStatus(id, `Couldn't start the game: ${e}`, "error");
+    }
+  }
+  clearInterval(mirror);
+  const st = syncStatus.get(id);
+  if (st?.cls === "error") {
+    status.textContent = st.text;
+    status.className = "play-status error";
+    buttons.replaceChildren(quitButton());
+    return;
+  }
+  status.textContent = "Done. Closing…";
+  setTimeout(() => invoke("quit"), 1200);
+}
+
 (async () => {
   try {
     setUser(await invoke("session_status"));
@@ -1045,6 +1235,8 @@ document.querySelectorAll(".nav-item[data-view]").forEach((b) => b.addEventListe
     setStatus(String(e), true);
     return;
   }
+  const playId = await invoke("launch_request").catch(() => null);
+  if (playId) return playMode(playId);
   if (userId) loadLibrary();
   else render();
 })();

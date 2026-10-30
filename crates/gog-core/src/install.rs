@@ -90,7 +90,7 @@ struct BuildList {
     items: Vec<Build>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Build {
     build_id: String,
     #[serde(default)]
@@ -267,16 +267,49 @@ fn choose_depots(depots: &[DepotRef], base: &str, owned: &HashSet<u64>, language
     (chosen, language)
 }
 
+async fn builds(http: &reqwest::Client, product_id: u64) -> Result<Vec<Build>> {
+    let url = format!("{CONTENT_SYSTEM}/products/{product_id}/os/windows/builds?generation=2");
+    Ok(check(http.get(url).send().await?).await?.json::<BuildList>().await?.items)
+}
+
+/// The newest public (non-beta) v2 build; the list is newest first.
+fn newest(builds: Vec<Build>, product_id: u64) -> Result<Build> {
+    builds
+        .into_iter()
+        .find(|b| b.branch.is_none() && b.generation == 2)
+        .ok_or(Error::NoBuild(product_id))
+}
+
 /// Work out what installing a game involves (no login needed).
 /// `owned` is the user's owned product ids, to include their DLC.
 pub async fn plan(http: &reqwest::Client, product_id: u64, owned: &HashSet<u64>, language: &str) -> Result<InstallPlan> {
-    let url = format!("{CONTENT_SYSTEM}/products/{product_id}/os/windows/builds?generation=2");
-    let builds: BuildList = check(http.get(url).send().await?).await?.json().await?;
-    let build = builds
-        .items
+    let build = newest(builds(http, product_id).await?, product_id)?;
+    plan_build(http, product_id, build, owned, language).await
+}
+
+/// Like [`plan`], for a specific build (e.g. to go back to an older version).
+pub async fn plan_for_build(
+    http: &reqwest::Client,
+    product_id: u64,
+    build_id: &str,
+    owned: &HashSet<u64>,
+    language: &str,
+) -> Result<InstallPlan> {
+    let build = builds(http, product_id)
+        .await?
         .into_iter()
-        .find(|b| b.branch.is_none() && b.generation == 2)
+        .find(|b| b.build_id == build_id || b.version_name == build_id)
         .ok_or(Error::NoBuild(product_id))?;
+    plan_build(http, product_id, build, owned, language).await
+}
+
+async fn plan_build(
+    http: &reqwest::Client,
+    product_id: u64,
+    build: Build,
+    owned: &HashSet<u64>,
+    language: &str,
+) -> Result<InstallPlan> {
     let manifest: BuildManifest = get_zlib_json(http, &build.link).await?;
     let (depots, language) = choose_depots(&manifest.depots, &manifest.base_product_id, owned, language);
     if depots.iter().all(|d| d.is_gog_depot) {
@@ -349,6 +382,8 @@ struct FileJob {
     product_id: String,
     chunks: Vec<Chunk>,
     size: u64,
+    /// Updating, and the file is the same as in the installed build.
+    unchanged: bool,
 }
 
 struct Downloader {
@@ -506,8 +541,45 @@ pub async fn install(
     progress: impl Fn(Progress) + Send + Sync + 'static,
     cancel: Arc<AtomicBool>,
 ) -> Result<InstalledGame> {
-    let dir = install_dir(plan, root);
+    install_into(http, plan, &install_dir(plan, root), None, token, progress, cancel).await
+}
+
+/// Each file of a build (lower-cased relative path) and its chunks' MD5s.
+type FileHashes = HashMap<String, Vec<String>>;
+
+fn file_key(manifest_path: &str) -> String {
+    rel_parts(manifest_path).join("/").to_lowercase()
+}
+
+/// Every file in a plan's depots, as [`FileHashes`].
+async fn file_hashes(http: &reqwest::Client, plan: &InstallPlan) -> Result<FileHashes> {
+    let mut files = HashMap::new();
+    for depot in &plan.depots {
+        let manifest: DepotManifest = get_zlib_json(http, &meta_url(&depot.manifest)).await?;
+        for item in manifest.depot.items {
+            if let Item::DepotFile { path, chunks } = item {
+                files.insert(file_key(&path), chunks.into_iter().map(|c| c.md5).collect());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Install `plan` into `dir`. With `previous` (the build already there), it's
+/// an update: unchanged files are kept without reading them, changed ones are
+/// downloaded, and files the new build no longer has are deleted.
+async fn install_into(
+    http: &reqwest::Client,
+    plan: &InstallPlan,
+    dir: &Path,
+    previous: Option<FileHashes>,
+    token: TokenSource,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+    cancel: Arc<AtomicBool>,
+) -> Result<InstalledGame> {
+    let dir = dir.to_path_buf();
     tokio::fs::create_dir_all(&dir).await?;
+    let mut current: HashSet<String> = HashSet::new();
 
     // Collect every file from every depot; later depots win on duplicates.
     let mut folders = CaseFolder { dirs: HashMap::new() };
@@ -520,12 +592,19 @@ pub async fn install(
         for item in manifest.depot.items {
             match item {
                 Item::DepotFile { path, chunks } => {
+                    let key = file_key(&path);
+                    let unchanged = previous
+                        .as_ref()
+                        .and_then(|p| p.get(&key))
+                        .is_some_and(|old| old.iter().eq(chunks.iter().map(|c| &c.md5)));
+                    current.insert(key);
                     let Some(path) = folders.path(&dir, &path) else { continue };
                     let job = FileJob {
                         size: chunks.iter().map(|c| c.size).sum(),
                         path: path.clone(),
                         product_id: depot.product_id.clone(),
                         chunks,
+                        unchanged,
                     };
                     match index.get(&path) {
                         Some(&i) => files[i] = job,
@@ -561,7 +640,14 @@ pub async fn install(
     let mut todo = Vec::new();
     for f in files {
         let existing = tokio::fs::metadata(&f.path).await.ok();
-        if existing.is_some_and(|m| m.is_file() && m.len() == f.size) && same_small_file(&f).await {
+        let present = existing.is_some_and(|m| m.is_file() && m.len() == f.size);
+        // When updating, a file that changed must be downloaded even if its
+        // size didn't; one that didn't change is kept as is.
+        let keep = match &previous {
+            Some(_) => present && (f.unchanged || matches_chunks(&f).await),
+            None => present && same_small_file(&f).await,
+        };
+        if keep {
             done += f.size;
             files_done += 1;
         } else {
@@ -590,6 +676,13 @@ pub async fn install(
 
     for d in empty_dirs {
         tokio::fs::create_dir_all(d).await?;
+    }
+    // Files the old build had and the new one doesn't. Only paths from the old
+    // manifest are touched, so saves or mods in the folder are left alone.
+    for gone in previous.iter().flat_map(|p| p.keys()).filter(|k| !current.contains(*k)) {
+        if let Some(path) = folders.path(&dir, gone) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
     #[cfg(unix)]
     for (path, target) in links {
@@ -620,6 +713,93 @@ async fn same_small_file(f: &FileJob) -> bool {
             .is_ok_and(|data| format!("{:x}", md5::compute(&data)) == chunk.md5),
         _ => true,
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub id: u64,
+    pub current_version: String,
+    pub new_version: String,
+}
+
+/// Whether a newer public build exists for a game galaxy-rs installed.
+/// `None` if it's up to date or wasn't installed by galaxy-rs.
+pub async fn check_update(http: &reqwest::Client, game: &InstalledGame) -> Result<Option<UpdateInfo>> {
+    let Some(record) = read_record(&game.path).filter(|r| r.product_id == game.id) else {
+        return Ok(None);
+    };
+    let latest = newest(builds(http, game.id).await?, game.id)?;
+    Ok((latest.build_id != record.build_id).then_some(UpdateInfo {
+        id: game.id,
+        current_version: record.version,
+        new_version: latest.version_name,
+    }))
+}
+
+/// Update a game galaxy-rs installed to the newest build, downloading only
+/// what changed. Like installing, it can be cancelled and run again.
+pub async fn update(
+    http: &reqwest::Client,
+    game: &InstalledGame,
+    owned: &HashSet<u64>,
+    token: TokenSource,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+    cancel: Arc<AtomicBool>,
+) -> Result<InstalledGame> {
+    let record = read_record(&game.path)
+        .filter(|r| r.product_id == game.id)
+        .ok_or_else(|| Error::NotManaged(game.name.clone()))?;
+    let all = builds(http, game.id).await?;
+    let installed = all.iter().find(|b| b.build_id == record.build_id).cloned();
+    let plan = plan_build(http, game.id, newest(all, game.id)?, owned, &record.language).await?;
+    // Compare against the installed build's files. If GOG no longer lists it,
+    // fall back to checking what's on disk, as a repair would.
+    let previous = match installed {
+        Some(b) => Some(file_hashes(http, &plan_build(http, game.id, b, owned, &record.language).await?).await?),
+        None => None,
+    };
+    install_into(http, &plan, &game.path, previous, token, progress, cancel).await
+}
+
+/// Whether the file on disk already has exactly the new chunks (e.g. an
+/// update that was interrupted after writing it). Reads the whole file, so
+/// it's only used for files that changed.
+async fn matches_chunks(f: &FileJob) -> bool {
+    let path = f.path.clone();
+    let chunks: Vec<(u64, String)> = f.chunks.iter().map(|c| (c.size, c.md5.clone())).collect();
+    tokio::task::spawn_blocking(move || {
+        let Ok(mut file) = std::fs::File::open(path) else { return false };
+        chunks.iter().all(|(size, md5)| {
+            let mut buf = vec![0; *size as usize];
+            file.read_exact(&mut buf).is_ok() && format!("{:x}", md5::compute(&buf)) == *md5
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Check every file of a galaxy-rs install against its build's manifest.
+/// Returns the files that are missing or differ (relative paths).
+pub async fn verify(http: &reqwest::Client, game: &InstalledGame, owned: &HashSet<u64>) -> Result<Vec<String>> {
+    let record = read_record(&game.path)
+        .filter(|r| r.product_id == game.id)
+        .ok_or_else(|| Error::NotManaged(game.name.clone()))?;
+    let plan = plan_for_build(http, game.id, &record.build_id, owned, &record.language).await?;
+    let mut folders = CaseFolder { dirs: HashMap::new() };
+    let mut bad = Vec::new();
+    for depot in &plan.depots {
+        let manifest: DepotManifest = get_zlib_json(http, &meta_url(&depot.manifest)).await?;
+        for item in manifest.depot.items {
+            let Item::DepotFile { path: rel, chunks } = item else { continue };
+            let Some(path) = folders.path(&game.path, &rel) else { continue };
+            let size = chunks.iter().map(|c| c.size).sum();
+            let job = FileJob { path, product_id: String::new(), chunks, size, unchanged: false };
+            if !matches_chunks(&job).await {
+                bad.push(rel_parts(&rel).join("/"));
+            }
+        }
+    }
+    Ok(bad)
 }
 
 pub fn read_record(dir: &Path) -> Option<InstallRecord> {
