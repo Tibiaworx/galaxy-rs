@@ -40,6 +40,8 @@ const PARALLEL_CHUNKS: usize = 4;
 const RETRIES: u32 = 4;
 /// Secure links are valid for a while; refresh well before they run out.
 const LINK_TTL: Duration = Duration::from_secs(15 * 60);
+/// Already-present files up to this size are checked by MD5 before being kept.
+const VERIFY_BELOW: u64 = 1 << 20;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// Written into every folder galaxy-rs installed, so we know it's ours to
 /// uninstall (and which build it is).
@@ -240,10 +242,25 @@ fn choose_depots(depots: &[DepotRef], base: &str, owned: &HashSet<u64>, language
         }
     }
     let mut chosen: Vec<DepotRef> = ours
-        .into_iter()
-        .filter(|d| d.is_gog_depot || lang_matches(&d.languages, &language))
-        .cloned()
+        .iter()
+        .filter(|d| !d.is_gog_depot && lang_matches(&d.languages, &language))
+        .map(|d| (*d).clone())
         .collect();
+    // GOG depots hold `goggame-<id>.info` and come one per language, all with
+    // the same file names: take only the ones for our language (else the
+    // language-neutral ones, else the first), per product.
+    let mut products: Vec<&str> = ours.iter().filter(|d| d.is_gog_depot).map(|d| d.product_id.as_str()).collect();
+    products.dedup();
+    for product in products {
+        let gog: Vec<&&DepotRef> = ours.iter().filter(|d| d.is_gog_depot && d.product_id == product).collect();
+        let neutral = |d: &&&DepotRef| d.languages.is_empty() || d.languages.iter().any(|l| l == "*");
+        let pick: Vec<&&DepotRef> = match gog.iter().filter(|d| lang_matches(&d.languages, &language)).count() {
+            0 if gog.iter().any(neutral) => gog.iter().copied().filter(neutral).collect(),
+            0 => gog.into_iter().take(1).collect(),
+            _ => gog.into_iter().filter(|d| lang_matches(&d.languages, &language)).collect(),
+        };
+        chosen.extend(pick.into_iter().map(|d| (*d).clone()));
+    }
     if chosen.iter().any(|d| d.os_bitness.iter().any(|b| b == "64")) {
         chosen.retain(|d| d.os_bitness.is_empty() || d.os_bitness.iter().any(|b| b == "64"));
     }
@@ -535,6 +552,8 @@ pub async fn install(
     }
 
     // Files already complete from an earlier, interrupted install are kept.
+    // Size alone can't tell apart small files that differ (e.g. another
+    // language's goggame-*.info), so those are compared by MD5 too.
     let total = files.iter().map(|f| f.size).sum();
     let files_total = files.len() as u64;
     let mut done = 0;
@@ -542,7 +561,7 @@ pub async fn install(
     let mut todo = Vec::new();
     for f in files {
         let existing = tokio::fs::metadata(&f.path).await.ok();
-        if existing.is_some_and(|m| m.is_file() && m.len() == f.size) {
+        if existing.is_some_and(|m| m.is_file() && m.len() == f.size) && same_small_file(&f).await {
             done += f.size;
             files_done += 1;
         } else {
@@ -590,6 +609,17 @@ pub async fn install(
     };
     tokio::fs::write(dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
     installed::add_manual_install(&dir).await?.ok_or(Error::NoGameInfo(dir))
+}
+
+/// For files of one chunk up to [`VERIFY_BELOW`], whether the file on disk
+/// has the chunk's MD5 (the whole file's). Larger files are trusted by size.
+async fn same_small_file(f: &FileJob) -> bool {
+    match f.chunks.as_slice() {
+        [chunk] if f.size <= VERIFY_BELOW => tokio::fs::read(&f.path)
+            .await
+            .is_ok_and(|data| format!("{:x}", md5::compute(&data)) == chunk.md5),
+        _ => true,
+    }
 }
 
 pub fn read_record(dir: &Path) -> Option<InstallRecord> {
@@ -650,8 +680,22 @@ mod tests {
         let owned: HashSet<u64> = [2].into();
         let (chosen, lang) = choose_depots(&depots, "1", &owned, "en-US");
         let ids: Vec<&str> = chosen.iter().map(|d| d.manifest.as_str()).collect();
-        assert_eq!(ids, ["1-en-US", "1-*", "1-en-US", "2-English"]);
+        assert_eq!(ids, ["1-en-US", "1-*", "2-English", "1-en-US"]);
         assert_eq!(lang, "en-US");
+    }
+
+    #[test]
+    fn takes_one_language_of_gog_depots() {
+        let depots = vec![
+            depot("1", &["cs-CZ", "en-US", "ko-KR"], &[], false),
+            depot("1", &["en-US"], &[], true),
+            depot("1", &["ko-KR"], &[], true),
+        ];
+        let (chosen, _) = choose_depots(&depots, "1", &HashSet::new(), "en-US");
+        let ids: Vec<&str> = chosen.iter().map(|d| d.manifest.as_str()).collect();
+        assert_eq!(ids, ["1-cs-CZ,en-US,ko-KR", "1-en-US"]);
+        let (chosen, _) = choose_depots(&depots, "1", &HashSet::new(), "fr-FR");
+        assert_eq!(chosen.iter().filter(|d| d.is_gog_depot).count(), 1);
     }
 
     #[test]

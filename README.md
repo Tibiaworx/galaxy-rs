@@ -109,9 +109,12 @@ Installs use GOG's content system, like Galaxy:
 2. From its manifest, galaxy-rs takes the depots for the base game and **any DLC you own**,
    in your language (English, else the first language the game has), 64-bit where both exist.
    A small GOG depot provides `goggame-<id>.info`, which says how to launch the game.
+   There's one per language, and only the one for your language is installed.
 3. Files are downloaded in chunks (4 files × 4 chunks at a time) through signed CDN links
    from `secure_link`, and each chunk's MD5 is checked. Files are written as `*.part` and
    renamed when complete, so a cancelled or failed install **resumes** where it stopped.
+   Running the install again also repairs it: files under 1 MiB are re-checked by MD5,
+   larger ones by size.
 4. Games go into `~/Games/GOG/<game>` by default (**Change folder…** in the install dialog,
    or `galaxy-rs install-dir PATH`). A `.galaxy-rs-install.json` file marks the folder as
    installed by galaxy-rs. Only such folders can be **uninstalled** (deleted) from the app.
@@ -138,8 +141,14 @@ Windows builds run through Proton, the same way Steam runs them:
 - **Prefixes.** Each game gets its own prefix in `~/.local/share/galaxy-rs/prefixes/<id>`
   (the Wine prefix is its `pfx` folder; the Windows user is `steamuser`). Cloud saves
   are synced in that prefix.
+- **Game fixes.** Each GOG game is looked up once in the [umu database](https://umu.openwinecomponents.org)
+  (as Heroic and Lutris do; cached in `~/.config/galaxy-rs/umu.json`). If it's also a Steam
+  game (`umu-<Steam app id>`), that app id is passed to Proton, so GE-Proton's
+  *protonfixes* and Valve Proton's per-game settings apply. Alan Wake, for example,
+  only starts with the `d3dcompiler_47` that GE-Proton installs for it.
 - **Choosing.** By default (*Auto*), native Linux builds run directly and Windows builds
-  use the newest Proton installed, falling back to system Wine. You can pick a Proton
+  use the newest **GE-Proton** if one is installed (its fixes cover games bought outside
+  Steam), else the newest Proton, else system Wine. You can pick a Proton
   version, system Wine or native per game (the dropdown on the **Installed** tab, or
   `galaxy-rs runner`), and change the default for all games. Choices are saved in
   `~/.config/galaxy-rs/runners.json`.

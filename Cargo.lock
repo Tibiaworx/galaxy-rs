@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "galaxy-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gog-core",
  "serde",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "gog-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "gog-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "chrono",

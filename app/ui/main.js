@@ -388,7 +388,7 @@ function runnerFromValue(v) {
 
 function runnerLabel(r) {
   if (r.type === "proton") return `Proton: ${r.name}`;
-  return { auto: "Auto (newest Proton)", wine: "System Wine", native: "Native" }[r.type];
+  return { auto: "Auto (GE-Proton if installed)", wine: "System Wine", native: "Native" }[r.type];
 }
 
 /** Compatibility tool picker for a game (Linux only). */

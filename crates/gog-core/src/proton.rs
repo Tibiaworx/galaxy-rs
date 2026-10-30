@@ -9,6 +9,13 @@
 //! Proton 5.13+ expects to run inside the Steam Linux Runtime container
 //! (`require_tool_appid` in its `toolmanifest.vdf`); when that runtime is
 //! installed we start Proton through it, the same way Steam does.
+//!
+//! Proton's per-game fixes are keyed by game. Like Heroic and Lutris, we look
+//! the GOG product up in the umu database (umu.openwinecomponents.org): an id
+//! like `umu-108710` means Steam app 108710, so we pass that as the Steam app
+//! id; GE-Proton's protonfixes and Valve Proton's own game settings then
+//! apply. Auto prefers GE-Proton, since Valve's Proton has no fixes for
+//! games bought outside Steam.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -40,6 +47,8 @@ pub struct ProtonVersion {
     /// The Steam Linux Runtime folder Proton should run in, if it needs one
     /// and it's installed.
     pub runtime: Option<PathBuf>,
+    /// Ships protonfixes (GE-Proton), which fix many non-Steam games on launch.
+    pub has_fixes: bool,
 }
 
 impl ProtonVersion {
@@ -103,6 +112,9 @@ pub enum Resolved {
         /// `STEAM_COMPAT_DATA_PATH`; the Wine prefix is its `pfx` folder.
         compat_data: PathBuf,
         steam_root: PathBuf,
+        /// The game's id in the umu database, if it has one.
+        umu_id: Option<String>,
+        product_id: u64,
     },
 }
 
@@ -141,7 +153,7 @@ impl Resolved {
                 c.arg(exe).args(args);
                 c
             }
-            Resolved::Proton { proton, compat_data, steam_root } => {
+            Resolved::Proton { proton, compat_data, steam_root, umu_id, product_id } => {
                 let script = proton.path.join("proton");
                 let mut c = match &proton.runtime {
                     Some(rt) => {
@@ -157,15 +169,75 @@ impl Resolved {
                     // Lets the runtime container see games installed outside $HOME.
                     .env("STEAM_COMPAT_INSTALL_PATH", install_dir)
                     .env("STEAM_COMPAT_LIBRARY_PATHS", install_dir)
-                    .env("SteamAppId", "0")
-                    .env("SteamGameId", "0")
-                    // GE-Proton's protonfixes look games up by store.
                     .env("STORE", "gog")
                     .env_remove("WINEPREFIX");
+                match game_ids(umu_id.as_deref(), *product_id) {
+                    GameIds::Steam(app) => {
+                        c.env("SteamAppId", &app).env("SteamGameId", &app).env("STEAM_COMPAT_APP_ID", &app);
+                    }
+                    GameIds::Umu(id) => {
+                        c.env("UMU_ID", id).env("SteamAppId", "0").env("SteamGameId", "0");
+                    }
+                    GameIds::None => {
+                        c.env("SteamAppId", "0").env("SteamGameId", "0");
+                    }
+                }
                 c
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GameIds<'a> {
+    /// The game is on Steam under this app id.
+    Steam(String),
+    /// Known to umu only (fixes are keyed by this id and the store).
+    Umu(&'a str),
+    None,
+}
+
+/// umu ids are `umu-<Steam app id>` for games that are also on Steam; ids of
+/// non-Steam games are other numbers (often the GOG id) or names.
+fn game_ids(umu_id: Option<&str>, product_id: u64) -> GameIds<'_> {
+    let Some(id) = umu_id else { return GameIds::None };
+    match id.strip_prefix("umu-") {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n != product_id.to_string() => {
+            GameIds::Steam(n.to_owned())
+        }
+        _ => GameIds::Umu(id),
+    }
+}
+
+const UMU_API: &str = "https://umu.openwinecomponents.org/umu_api.php";
+
+#[derive(Deserialize)]
+struct UmuEntry {
+    umu_id: String,
+}
+
+/// The game's umu id, looked up once and cached in `umu.json` (including
+/// "none"). A failed lookup isn't cached, so it's retried next launch.
+pub async fn umu_id(product_id: u64) -> Option<String> {
+    let mut cache: HashMap<u64, Option<String>> = store::load_umu_cache().await.ok().flatten().unwrap_or_default();
+    if let Some(hit) = cache.get(&product_id) {
+        return hit.clone();
+    }
+    let lookup = async {
+        let resp = crate::http_client()
+            .get(UMU_API)
+            .query(&[("store", "gog"), ("codename", &product_id.to_string())])
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        let entries: Vec<UmuEntry> = resp.error_for_status().ok()?.json().await.ok()?;
+        Some(entries.into_iter().next().map(|e| e.umu_id))
+    };
+    let found = lookup.await?;
+    cache.insert(product_id, found.clone());
+    let _ = store::save_umu_cache(&cache).await;
+    found
 }
 
 /// Folder holding a game's Proton prefix.
@@ -176,7 +248,11 @@ pub fn compat_data_dir(product_id: u64) -> Result<PathBuf> {
 /// Work out how a game will be run, from its saved setting.
 pub async fn resolve_for_game(game: &InstalledGame) -> Result<Resolved> {
     let settings = RunnerSettings::load().await?;
-    resolve(settings.for_game(game.id), game)
+    let mut resolved = resolve(settings.for_game(game.id), game)?;
+    if let Resolved::Proton { umu_id: id, .. } = &mut resolved {
+        *id = umu_id(game.id).await;
+    }
+    Ok(resolved)
 }
 
 pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
@@ -185,7 +261,13 @@ pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
     }
     let proton = |p: ProtonVersion| -> Result<Resolved> {
         let steam_root = steam_roots().into_iter().next().ok_or(Error::NoSteam)?;
-        Ok(Resolved::Proton { proton: p, compat_data: compat_data_dir(game.id)?, steam_root })
+        Ok(Resolved::Proton {
+            proton: p,
+            compat_data: compat_data_dir(game.id)?,
+            steam_root,
+            umu_id: None,
+            product_id: game.id,
+        })
     };
     match runner {
         Runner::Native => Ok(Resolved::Native),
@@ -198,12 +280,20 @@ pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
             if !game.is_windows_build() {
                 return Ok(Resolved::Native);
             }
-            match find_protons().into_iter().next() {
+            match auto_proton() {
                 Some(p) => proton(p),
                 None => Ok(Resolved::Wine),
             }
         }
     }
+}
+
+/// What Auto uses: the newest GE-Proton (or other build with protonfixes),
+/// else the newest Proton.
+pub fn auto_proton() -> Option<ProtonVersion> {
+    let protons = find_protons();
+    let fixes = protons.iter().position(|p| p.has_fixes);
+    protons.into_iter().nth(fixes.unwrap_or(0))
 }
 
 /// Steam install folders, most likely first, without duplicates.
@@ -284,7 +374,8 @@ pub fn find_protons() -> Vec<ProtonVersion> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let version = std::fs::read_to_string(path.join("version")).unwrap_or_default().trim().to_owned();
             let runtime = required_runtime(&path, &common);
-            found.push(ProtonVersion { name, path, version, runtime });
+            let has_fixes = path.join("protonfixes").is_dir();
+            found.push(ProtonVersion { name, path, version, runtime, has_fixes });
         }
     }
     found.sort_by(|a, b| b.build_time().cmp(&a.build_time()).then_with(|| a.name.cmp(&b.name)));
@@ -339,11 +430,21 @@ mod tests {
     }
 
     #[test]
+    fn maps_umu_ids() {
+        assert_eq!(game_ids(Some("umu-108710"), 1207659037), GameIds::Steam("108710".into()));
+        assert_eq!(game_ids(Some("umu-1228964594"), 1228964594), GameIds::Umu("umu-1228964594"));
+        assert_eq!(game_ids(Some("umu-somegame"), 5), GameIds::Umu("umu-somegame"));
+        assert_eq!(game_ids(None, 5), GameIds::None);
+    }
+
+    #[test]
     fn proton_prefix_uses_steamuser() {
         let r = Resolved::Proton {
-            proton: ProtonVersion { name: "P".into(), path: "/p".into(), version: String::new(), runtime: None },
+            proton: ProtonVersion { name: "P".into(), path: "/p".into(), version: String::new(), runtime: None, has_fixes: false },
             compat_data: "/data/1".into(),
             steam_root: "/steam".into(),
+            umu_id: None,
+            product_id: 1,
         };
         match r.path_context() {
             PathContext::Wine { prefix, user } => {

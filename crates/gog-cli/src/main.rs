@@ -439,7 +439,7 @@ async fn list_protons() -> Result<()> {
 
 fn runner_text(r: &Runner) -> String {
     match r {
-        Runner::Auto => "auto (native, else newest Proton, else wine)".into(),
+        Runner::Auto => "auto (native, else GE-Proton, else newest Proton, else wine)".into(),
         Runner::Proton { name } => format!("proton:{name}"),
         Runner::Wine => "wine".into(),
         Runner::Native => "native".into(),

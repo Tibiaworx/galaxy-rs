@@ -75,6 +75,15 @@ pub async fn save_runner_settings(settings: &crate::proton::RunnerSettings) -> R
     write_json(&config_dir()?.join("runners.json"), settings).await
 }
 
+/// GOG product id -> umu database id (None: not in the database).
+pub async fn load_umu_cache() -> Result<Option<std::collections::HashMap<u64, Option<String>>>> {
+    read_json(&config_dir()?.join("umu.json")).await
+}
+
+pub async fn save_umu_cache(cache: &std::collections::HashMap<u64, Option<String>>) -> Result<()> {
+    write_json(&config_dir()?.join("umu.json"), cache).await
+}
+
 fn sync_state_path(product_id: u64) -> Result<PathBuf> {
     Ok(config_dir()?.join("saves").join(format!("{product_id}.json")))
 }
