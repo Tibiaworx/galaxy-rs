@@ -124,15 +124,17 @@ struct InstallInfo {
     free: Option<u64>,
 }
 
-async fn plan_install(id: u64, state: &AppState) -> CmdResult<InstallPlan> {
+async fn plan_install(id: u64, language: Option<String>, state: &AppState) -> CmdResult<InstallPlan> {
     let owned = state.owned.lock().unwrap().clone();
-    install::plan(&gog_core::http_client(), id, &owned, "en-US").await.map_err(err)
+    let language = language.unwrap_or_else(|| "en-US".into());
+    install::plan(&gog_core::http_client(), id, &owned, &language).await.map_err(err)
 }
 
-/// What installing a game would download, and where to.
+/// What installing a game would download, and where to. `language` defaults
+/// to English (or the game's first language).
 #[tauri::command]
-async fn install_info(id: u64, state: State<'_, AppState>) -> CmdResult<InstallInfo> {
-    let plan = plan_install(id, &state).await?;
+async fn install_info(id: u64, language: Option<String>, state: State<'_, AppState>) -> CmdResult<InstallInfo> {
+    let plan = plan_install(id, language, &state).await?;
     let root = install::install_root().await.map_err(err)?;
     Ok(InstallInfo { target: install::install_dir(&plan, &root), free: free_space(&root), root, plan })
 }
@@ -172,7 +174,12 @@ struct InstallEvent {
 /// Download and install a game. Progress arrives as `install-progress` events;
 /// resolves with the installed game when done.
 #[tauri::command]
-async fn install_game(id: u64, app: AppHandle, state: State<'_, AppState>) -> CmdResult<InstalledGame> {
+async fn install_game(
+    id: u64,
+    language: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<InstalledGame> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut installs = state.installs.lock().unwrap();
@@ -182,7 +189,7 @@ async fn install_game(id: u64, app: AppHandle, state: State<'_, AppState>) -> Cm
         installs.insert(id, cancel.clone());
     }
     let result = async {
-        let plan = plan_install(id, &state).await?;
+        let plan = plan_install(id, language, &state).await?;
         let root = install::install_root().await.map_err(err)?;
         let token = token_source(&app);
         let emitter = app.clone();
@@ -220,12 +227,13 @@ fn token_source(app: &AppHandle) -> TokenSource {
 
 /// Games galaxy-rs installed that have a newer build.
 #[tauri::command]
-async fn check_updates() -> CmdResult<Vec<install::UpdateInfo>> {
+async fn check_updates(state: State<'_, AppState>) -> CmdResult<Vec<install::UpdateInfo>> {
     let http = gog_core::http_client();
+    let owned = state.owned.lock().unwrap().clone();
     let mut updates = Vec::new();
     for game in installed::installed_games().await.map_err(err)?.iter().filter(|g| g.managed) {
         // One game's failure (e.g. delisted) shouldn't hide the others.
-        if let Ok(Some(u)) = install::check_update(&http, game).await {
+        if let Ok(Some(u)) = install::check_update(&http, game, &owned).await {
             updates.push(u);
         }
     }
@@ -446,6 +454,28 @@ async fn sync_saves(id: u64, resolution: Resolution, state: State<'_, AppState>)
         .map_err(err)
 }
 
+#[derive(Clone, Serialize)]
+struct PrepareEvent {
+    id: u64,
+    text: String,
+}
+
+/// Before a launch: install the redistributables the game needs into its
+/// prefix (once). Steps arrive as `prepare-status` events. Never fails the
+/// launch: problems are returned as a message and the game can still start.
+#[tauri::command]
+async fn prepare_game(id: u64, app: AppHandle) -> CmdResult<Option<String>> {
+    let game = find_game(id).await?;
+    let resolved = proton::resolve_for_game(&game).await.map_err(err)?;
+    let emit = move |text: String| {
+        let _ = app.emit("prepare-status", PrepareEvent { id, text });
+    };
+    match gog_core::redist::prepare(&gog_core::http_client(), &game, &resolved, emit).await {
+        Ok(_) => Ok(None),
+        Err(e) => Ok(Some(format!("Couldn't set up redistributables: {e}"))),
+    }
+}
+
 /// Start the game; resolves once it (and anything it spawned) has exited.
 #[tauri::command]
 async fn play_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
@@ -540,6 +570,7 @@ fn main() {
             cancel_install,
             uninstall_game,
             check_updates,
+            prepare_game,
             update_game,
             add_to_steam,
             launch_request,

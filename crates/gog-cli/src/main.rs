@@ -57,6 +57,13 @@ enum Command {
     Update { id: u64 },
     /// Check a galaxy-rs install's files against its build.
     Verify { id: u64 },
+    /// Install the redistributables (VC++ runtimes, PhysX, …) a game needs into
+    /// its prefix now (normally done on first launch). `--force` redoes them.
+    Redist {
+        id: u64,
+        #[arg(long)]
+        force: bool,
+    },
     /// Add an installed game to Steam as a non-Steam game (Steam must be closed).
     /// Steam then starts it through galaxy-rs, which syncs GOG cloud saves
     /// before and after playing.
@@ -167,10 +174,12 @@ async fn main() -> Result<()> {
         Command::Install { id, dir, lang, dry_run, build } => install(id, dir, &lang, dry_run, build).await,
         Command::Updates => {
             let http = gog_core::http_client();
+            let owned = session().await?.library().await?.into_iter().map(|g| g.id).collect();
             let mut any = false;
             for g in installed::installed_games().await? {
-                if let Some(u) = gog_core::install::check_update(&http, &g).await? {
-                    println!("{:>12}  {}  {} -> {}", g.id, g.name, u.current_version, u.new_version);
+                if let Some(u) = gog_core::install::check_update(&http, &g, &owned).await? {
+                    let dlc = if u.new_dlc.is_empty() { String::new() } else { format!("  + DLC: {}", u.new_dlc.join(", ")) };
+                    println!("{:>12}  {}  {} -> {}{dlc}", g.id, g.name, u.current_version, u.new_version);
                     any = true;
                 }
             }
@@ -180,6 +189,20 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Update { id } => update(id).await,
+        Command::Redist { id, force } => {
+            let game = installed_game(id).await?;
+            let runner = proton::resolve_for_game(&game).await?;
+            if force {
+                if let proton::Resolved::Proton { compat_data, .. } = &runner {
+                    let _ = std::fs::remove_file(compat_data.join("galaxy-rs-redist.json"));
+                }
+            }
+            let http = gog_core::http_client();
+            println!("{} needs: {}", game.name, gog_core::redist::needed(&http, &game).await?.join(", "));
+            let done = gog_core::redist::prepare(&http, &game, &runner, |s| println!("  {s}")).await?;
+            println!("{}", if done.is_empty() { "Nothing to install.".to_owned() } else { format!("Installed: {}", done.join(", ")) });
+            Ok(())
+        }
         Command::SteamAdd { id, launcher, config_dir } => steam_add(id, launcher, config_dir).await,
         Command::Verify { id } => {
             let game = installed_game(id).await?;
@@ -396,13 +419,16 @@ async fn steam_add(id: u64, launcher: Option<Vec<String>>, config_dir: Option<Pa
 async fn update(id: u64) -> Result<()> {
     let game = installed_game(id).await?;
     let http = gog_core::http_client();
-    let Some(info) = gog_core::install::check_update(&http, &game).await? else {
+    let mut session = session().await?;
+    let owned = session.library().await?.into_iter().map(|g| g.id).collect();
+    let Some(info) = gog_core::install::check_update(&http, &game, &owned).await? else {
         println!("{} is up to date (or wasn't installed by galaxy-rs).", game.name);
         return Ok(());
     };
     println!("Updating {} from {} to {}...", game.name, info.current_version, info.new_version);
-    let mut session = session().await?;
-    let owned = session.library().await?.into_iter().map(|g| g.id).collect();
+    if !info.new_dlc.is_empty() {
+        println!("  adding DLC: {}", info.new_dlc.join(", "));
+    }
     let (token, cancel, progress) = download_tools(session);
     let result = gog_core::install::update(&http, &game, &owned, token, progress, cancel).await;
     println!();
@@ -429,12 +455,17 @@ async fn install(id: u64, dir: Option<PathBuf>, lang: &str, dry_run: bool, build
         None => gog_core::install::install_root().await?,
     };
     let target = gog_core::install::install_dir(&plan, &root);
+    let dlc = match plan.dlc.len() {
+        0 => "no DLC".to_owned(),
+        n => format!("{n} DLC"),
+    };
     println!(
-        "{} (build {}, {}, {})\n  download {}, on disk {}\n  into {}",
+        "{} (build {}, {} of {}, {})\n  download {}, on disk {}\n  into {}",
         plan.name,
         plan.version,
         plan.language,
-        if plan.depots.iter().any(|d| d.is_dlc(id)) { "with DLC" } else { "no DLC" },
+        plan.languages.join(" "),
+        dlc,
         gib(plan.download_size),
         gib(plan.disk_size),
         target.display()
@@ -535,6 +566,10 @@ async fn play(id: u64) -> Result<()> {
     }
 
     let runner = proton::resolve_for_game(&game).await?;
+    let setup = gog_core::redist::prepare(&gog_core::http_client(), &game, &runner, |s| println!("{s}")).await;
+    if let Err(e) = setup {
+        println!("Couldn't set up redistributables ({e}); starting anyway.");
+    }
     println!("Starting {} ({})...", game.name, runner.describe());
     let g = game.clone();
     tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&g, &runner)).await??;

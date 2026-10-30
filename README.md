@@ -23,6 +23,8 @@ equally well on **Linux** and Windows.
 | Download / install / uninstall games (v2 depots, resumable, owned DLC) | ✅ Working |
 | Update installed games (only changed files), verify, install older builds | ✅ Working |
 | Add games to Steam (Steam Deck), syncing GOG cloud saves around play | ✅ Working |
+| Choose install language; install owned DLC, incl. DLC bought later | ✅ Working |
+| Redistributables (VC++, PhysX, OpenAL, …) installed into prefixes on first launch | ✅ Working |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
 
@@ -134,8 +136,21 @@ paths from the old manifest are ever deleted, so saves or mods in the folder are
 `galaxy-rs verify ID` checks every file against the build, and `galaxy-rs install ID
 --build VERSION` installs an older build.
 
-Not done yet: redistributables (DirectX/VC++ installers; Proton
-covers most of these), and choosing the language.
+**Language.** The install dialog lists the languages the game comes in (English is picked
+by default) and re-plans the download when you change it (`galaxy-rs install ID --lang
+de-DE`). Updates keep the language the game was installed in.
+
+**DLC.** DLC you own is included when a game is installed. DLC you buy later is detected
+on the **Installed** tab (*New DLC: …*) and installed with **Install DLC** (or `galaxy-rs
+update ID`), which downloads only the DLC's files.
+
+**Redistributables.** Builds list the runtimes they need (Visual C++, PhysX, OpenAL, XNA,
+.NET Core/Desktop Runtime, UE4 prerequisites…). Before a game's first launch galaxy-rs
+downloads them from GOG's dependency repository, once, into `~/.local/share/galaxy-rs/redist`,
+and runs their silent installers in the game's prefix. The prefix records what was
+installed (`galaxy-rs-redist.json`), so this happens once per prefix. Skipped: DirectX
+(Proton ships those DLLs), the .NET Framework (wine-mono stands in for it), and Galaxy's own
+internal tools. `galaxy-rs redist ID [--force]` runs this on demand.
 
 ### Steam / Steam Deck
 
@@ -213,6 +228,7 @@ galaxy-rs install-dir [DIR]            # show / set where games are installed
 galaxy-rs updates          # installed games with a newer build
 galaxy-rs update ID        # update (downloads only what changed; Ctrl-C, re-run to resume)
 galaxy-rs verify ID        # check a galaxy-rs install's files
+galaxy-rs redist ID        # install the game's redistributables into its prefix now (--force: redo)
 galaxy-rs steam-add ID     # add to Steam as a non-Steam game (Steam must be closed)
 galaxy-rs installed        # installed games
 galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)

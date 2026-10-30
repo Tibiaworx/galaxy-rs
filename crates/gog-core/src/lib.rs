@@ -12,6 +12,7 @@ pub mod installed;
 pub mod launch;
 pub mod library;
 pub mod proton;
+pub mod redist;
 pub mod saves;
 pub mod steam;
 pub mod store;

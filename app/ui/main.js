@@ -130,12 +130,27 @@ function gib(bytes) {
 }
 
 /** Show what an install involves and ask where; then install. */
+/** "de-DE" → "German (Germany)", falling back to the code. */
+function languageName(code) {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) || code;
+  } catch {
+    return code;
+  }
+}
+
+/** Show what an install involves, let the user pick language and folder; then install. */
 async function startInstall(id, name, image) {
   if (installs.get(id)?.state === "running") return switchView("downloads");
   let info;
+  let language = null;
+  const fetchInfo = async () => {
+    info = await invoke("install_info", { id, language });
+    language = info.plan.language;
+  };
   setStatus("Preparing install…");
   try {
-    info = await invoke("install_info", { id });
+    await fetchInfo();
     setStatus("");
   } catch (e) {
     setStatus("");
@@ -144,11 +159,31 @@ async function startInstall(id, name, image) {
   }
   for (;;) {
     const low = info.free != null && info.free < info.plan.disk_size;
-    const body = [
-      el("p", { textContent: `Version ${info.plan.version} · ${info.plan.language}` }),
+    const body = [el("p", { textContent: `Version ${info.plan.version}` })];
+    let picked = null;
+    if (info.plan.languages.length > 1) {
+      const select = el(
+        "select",
+        { className: "select", title: "Language" },
+        ...info.plan.languages.map((l) => el("option", { value: l, textContent: languageName(l) }))
+      );
+      select.value = info.plan.language;
+      select.addEventListener("change", () => {
+        picked = select.value;
+        // Re-plan in the new language (sizes and files differ).
+        document.querySelector("#modal-buttons button")?.click();
+      });
+      body.push(el("p", { className: "field" }, el("span", { textContent: "Language " }), select));
+    } else {
+      body.push(el("p", { className: "muted", textContent: `Language: ${languageName(info.plan.language)}` }));
+    }
+    if (info.plan.dlc.length) {
+      body.push(el("p", { textContent: `Includes your DLC: ${info.plan.dlc.map(([, n]) => n).join(", ")}` }));
+    }
+    body.push(
       el("p", { textContent: `Download ${gib(info.plan.download_size)}, ${gib(info.plan.disk_size)} on disk.` }),
-      el("p", {}, "Install to ", el("code", { textContent: info.target })),
-    ];
+      el("p", {}, "Install to ", el("code", { textContent: info.target }))
+    );
     if (info.free != null) {
       body.push(el("p", { className: low ? "error-text" : "muted", textContent: `${gib(info.free)} free${low ? " — not enough space" : ""}` }));
     }
@@ -160,25 +195,35 @@ async function startInstall(id, name, image) {
       { label: "Change folder…", value: "folder" },
       { label: "Cancel", value: null },
     ]);
+    if (picked) {
+      // The language select closed the dialog to re-plan; show it again.
+      language = picked;
+      try {
+        await fetchInfo();
+      } catch (e) {
+        setStatus(`Couldn't change the language: ${e}`, true);
+      }
+      continue;
+    }
     if (choice === "folder") {
       try {
         const root = await invoke("choose_install_root");
-        if (root) info = await invoke("install_info", { id });
+        if (root) await fetchInfo();
       } catch (e) {
         setStatus(`Couldn't change the install folder: ${e}`, true);
       }
       continue;
     }
-    if (choice === "install") runInstall(id, info.plan.name, image);
+    if (choice === "install") runInstall(id, info.plan.name, image, language);
     return;
   }
 }
 
-async function runInstall(id, name, image) {
-  installs.set(id, { name, image, state: "running", progress: null, error: null });
+async function runInstall(id, name, image, language = null) {
+  installs.set(id, { name, image, state: "running", progress: null, error: null, language });
   updateInstallViews(id);
   try {
-    const game = await invoke("install_game", { id });
+    const game = await invoke("install_game", { id, language });
     installs.set(id, { ...installs.get(id), state: "done" });
     installed = await invoke("installed_games");
     setStatus(`${game.name} is installed.`);
@@ -187,6 +232,13 @@ async function runInstall(id, name, image) {
     installs.set(id, { ...installs.get(id), state: cancelled ? "cancelled" : "failed", error: cancelled ? null : String(e) });
   }
   updateInstallViews(id, true);
+}
+
+function updateText(u) {
+  const parts = [];
+  if (u.current_version !== u.new_version) parts.push(`Update available: ${u.current_version} → ${u.new_version}`);
+  if (u.new_dlc.length) parts.push(`New DLC: ${u.new_dlc.join(", ")}`);
+  return parts.join(" · ");
 }
 
 async function runUpdate(game) {
@@ -221,6 +273,8 @@ function updateInstallViews(id, full = false) {
     if (box) box.replaceWith(buyBox(currentProduct));
   } else if (view === "installed" && full) loadInstalled();
 }
+
+listen("prepare-status", ({ payload }) => setGameStatus(payload.id, payload.text));
 
 listen("install-progress", ({ payload }) => {
   const job = installs.get(payload.id);
@@ -269,7 +323,7 @@ function renderDownloads() {
         retry.addEventListener("click", () => {
           const g = installed.find((x) => x.id === id);
           if (job.kind === "update" && g) runUpdate(g);
-          else runInstall(id, job.name, job.image);
+          else runInstall(id, job.name, job.image, job.language ?? null);
         });
         actions.append(retry);
       }
@@ -543,8 +597,10 @@ function renderInstalled() {
       const upd = updates.get(g.id);
       const downloading = installs.get(g.id)?.state === "running";
       const extra = [];
+      const onlyDlc = upd && upd.current_version === upd.new_version;
       if (upd) {
-        const b = el("button", { className: "btn", textContent: downloading ? "Updating…" : "Update", disabled: isBusy || downloading || !userId });
+        const label = downloading ? "Updating…" : onlyDlc ? "Install DLC" : "Update";
+        const b = el("button", { className: "btn", textContent: label, disabled: isBusy || downloading || !userId });
         b.addEventListener("click", () => runUpdate(g));
         extra.push(b);
       }
@@ -560,7 +616,7 @@ function renderInstalled() {
           { className: "info" },
           el("div", { className: "name", textContent: g.name }),
           el("div", { className: "path", textContent: g.path }),
-          upd ? el("div", { className: "sync warn", textContent: `Update available: ${upd.current_version} → ${upd.new_version}` }) : "",
+          upd ? el("div", { className: "sync warn", textContent: updateText(upd) }) : "",
           el("div", { className: `sync ${st.cls}`, textContent: st.text })
         ),
         el("div", { className: "actions" }, ...(runners?.linux ? runnerControls(g, isBusy) : []), ...extra, play, sync, manage)
@@ -681,6 +737,11 @@ async function playGame(game) {
       }
       if (!ok) return;
     }
+
+    // First launch: install the redistributables the game needs (once per prefix).
+    setGameStatus(game.id, "Getting ready…");
+    const problem = await invoke("prepare_game", { id: game.id }).catch((e) => String(e));
+    if (problem) setGameStatus(game.id, problem, "warn");
 
     setGameStatus(game.id, "Playing…", "ok");
     try {
@@ -1208,6 +1269,8 @@ async function playMode(id) {
   if (userId) {
     await playGame(game);
   } else {
+    setGameStatus(id, "Getting ready…");
+    await invoke("prepare_game", { id }).catch(() => null);
     setGameStatus(id, "Playing…", "ok");
     try {
       await invoke("play_game", { id });

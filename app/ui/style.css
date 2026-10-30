@@ -417,3 +417,4 @@ body.play-mode .sidebar { display: none; }
   .play { flex-direction: column; text-align: center; }
   .play-buttons { justify-content: center; }
 }
+.modal .field { display: flex; align-items: center; gap: 10px; }

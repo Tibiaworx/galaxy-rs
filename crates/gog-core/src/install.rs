@@ -60,7 +60,13 @@ pub struct InstallPlan {
     /// Folder name inside the install root.
     pub install_directory: String,
     pub language: String,
+    /// Languages the game can be installed in (`en-US`, …).
+    pub languages: Vec<String>,
     pub depots: Vec<DepotRef>,
+    /// Redistributables the build asks for (`MSVC2019`, `DirectX`, …).
+    pub dependencies: Vec<String>,
+    /// Owned DLC included in this install: (product id, name).
+    pub dlc: Vec<(u64, String)>,
     /// Bytes to download (compressed) and to write to disk.
     pub download_size: u64,
     pub disk_size: u64,
@@ -83,6 +89,12 @@ pub struct InstallRecord {
     pub version: String,
     pub language: String,
     pub installed_at: DateTime<Utc>,
+    /// Redistributables the build needs (missing in records from before 0.6).
+    #[serde(default)]
+    pub dependencies: Option<Vec<String>>,
+    /// DLC product ids installed.
+    #[serde(default)]
+    pub dlc: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +122,8 @@ struct BuildManifest {
     depots: Vec<DepotRef>,
     #[serde(default)]
     products: Vec<ManifestProduct>,
+    #[serde(default)]
+    dependencies: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -193,7 +207,7 @@ struct Endpoint {
     priority: i64,
 }
 
-async fn get_zlib_json<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T> {
+pub(crate) async fn get_zlib_json<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T> {
     let bytes = check(http.get(url).send().await?).await?.bytes().await?;
     // Manifests are zlib-compressed JSON, but a few are served plain.
     let mut json = Vec::new();
@@ -208,7 +222,7 @@ fn meta_url(hash: &str) -> String {
 }
 
 /// `abcdef…` → `ab/cd/abcdef…`, how the CDN shards files.
-fn galaxy_path(hash: &str) -> String {
+pub(crate) fn galaxy_path(hash: &str) -> String {
     if hash.len() < 4 {
         return hash.to_owned();
     }
@@ -321,6 +335,24 @@ async fn plan_build(
         .find(|p| p.product_id == manifest.base_product_id)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| manifest.install_directory.clone());
+    // Languages the base game's content comes in.
+    let mut languages: Vec<String> = manifest
+        .depots
+        .iter()
+        .filter(|d| !d.is_gog_depot && d.product_id == manifest.base_product_id)
+        .flat_map(|d| d.languages.iter().cloned())
+        .filter(|l| l != "*")
+        .collect();
+    languages.sort();
+    languages.dedup();
+    let mut dlc: Vec<(u64, String)> = Vec::new();
+    for d in depots.iter().filter(|d| d.product_id != manifest.base_product_id) {
+        let Ok(id) = d.product_id.parse() else { continue };
+        if !dlc.iter().any(|(x, _)| *x == id) {
+            let name = manifest.products.iter().find(|p| p.product_id == d.product_id).map(|p| p.name.clone());
+            dlc.push((id, name.unwrap_or_else(|| d.product_id.clone())));
+        }
+    }
     Ok(InstallPlan {
         product_id,
         name,
@@ -328,9 +360,12 @@ async fn plan_build(
         version: build.version_name,
         install_directory: manifest.install_directory,
         language,
+        languages,
         download_size: depots.iter().map(|d| d.compressed_size).sum(),
         disk_size: depots.iter().map(|d| d.size).sum(),
         depots,
+        dependencies: manifest.dependencies,
+        dlc,
     })
 }
 
@@ -388,7 +423,7 @@ struct FileJob {
 
 struct Downloader {
     http: reqwest::Client,
-    token: TokenSource,
+    token: Option<TokenSource>,
     links: Mutex<HashMap<String, (Vec<Endpoint>, Instant)>>,
     cancel: Arc<AtomicBool>,
     done: AtomicU64,
@@ -431,9 +466,15 @@ impl Downloader {
                 return Ok(eps.clone());
             }
         }
-        let token = (self.token)().await?;
-        let url = format!("{CONTENT_SYSTEM}/products/{product_id}/secure_link?_version=2&generation=2&path=/");
-        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        let resp = if product_id == DEPENDENCIES {
+            let url = format!("{CONTENT_SYSTEM}/open_link?_version=2&generation=2&path=/dependencies/store/");
+            self.http.get(url).send().await?
+        } else {
+            let token_source = self.token.as_ref().ok_or(Error::NotLoggedIn)?;
+            let token = token_source().await?;
+            let url = format!("{CONTENT_SYSTEM}/products/{product_id}/secure_link?_version=2&generation=2&path=/");
+            self.http.get(url).bearer_auth(token).send().await?
+        };
         let mut eps = check(resp).await?.json::<SecureLinks>().await?.urls;
         eps.sort_by_key(|e| std::cmp::Reverse(e.priority));
         links.insert(product_id.to_owned(), (eps.clone(), Instant::now()));
@@ -516,6 +557,10 @@ impl Downloader {
 }
 
 fn chunk_url(ep: &Endpoint, hash: &str) -> String {
+    // Open links (dependencies) have no parameters: the chunk path is appended.
+    if !ep.parameters.contains_key("path") {
+        return format!("{}/{}", ep.url_format.trim_end_matches('/'), galaxy_path(hash));
+    }
     let mut url = ep.url_format.clone();
     for (key, value) in &ep.parameters {
         let mut value = match value {
@@ -577,6 +622,56 @@ async fn install_into(
     progress: impl Fn(Progress) + Send + Sync + 'static,
     cancel: Arc<AtomicBool>,
 ) -> Result<InstalledGame> {
+    let sources: Vec<DepotSource> = plan
+        .depots
+        .iter()
+        .map(|d| DepotSource { meta_url: meta_url(&d.manifest), product_id: d.product_id.clone() })
+        .collect();
+    fetch_depots(http, dir, &sources, previous, Some(token), progress, cancel).await?;
+
+    let installed_dlc: Vec<u64> = plan
+        .depots
+        .iter()
+        .filter(|d| d.is_dlc(plan.product_id))
+        .filter_map(|d| d.product_id.parse().ok())
+        .collect::<std::collections::BTreeSet<u64>>()
+        .into_iter()
+        .collect();
+    let record = InstallRecord {
+        product_id: plan.product_id,
+        build_id: plan.build_id.clone(),
+        version: plan.version.clone(),
+        language: plan.language.clone(),
+        installed_at: Utc::now(),
+        dependencies: Some(plan.dependencies.clone()),
+        dlc: installed_dlc,
+    };
+    let dir = dir.to_path_buf();
+    tokio::fs::write(dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
+    installed::add_manual_install(&dir).await?.ok_or(Error::NoGameInfo(dir))
+}
+
+/// A depot to download: where its manifest is and which product's CDN
+/// links (or, for [`DEPENDENCIES`], the open dependency CDN) serve it.
+pub(crate) struct DepotSource {
+    pub meta_url: String,
+    pub product_id: String,
+}
+
+/// `DepotSource::product_id` for redistributables, which need no login.
+pub(crate) const DEPENDENCIES: &str = "dependencies";
+
+/// Download depots' files into `dir` (see [`install_into`] for `previous`).
+/// `token` is only needed for game depots.
+pub(crate) async fn fetch_depots(
+    http: &reqwest::Client,
+    dir: &Path,
+    sources: &[DepotSource],
+    previous: Option<FileHashes>,
+    token: Option<TokenSource>,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
     let dir = dir.to_path_buf();
     tokio::fs::create_dir_all(&dir).await?;
     let mut current: HashSet<String> = HashSet::new();
@@ -587,8 +682,8 @@ async fn install_into(
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     let mut links: Vec<(PathBuf, String)> = Vec::new();
     let mut empty_dirs: Vec<PathBuf> = Vec::new();
-    for depot in &plan.depots {
-        let manifest: DepotManifest = get_zlib_json(http, &meta_url(&depot.manifest)).await?;
+    for depot in sources {
+        let manifest: DepotManifest = get_zlib_json(http, &depot.meta_url).await?;
         for item in manifest.depot.items {
             match item {
                 Item::DepotFile { path, chunks } => {
@@ -692,16 +787,7 @@ async fn install_into(
     #[cfg(not(unix))]
     let _ = links;
     dl.report(true);
-
-    let record = InstallRecord {
-        product_id: plan.product_id,
-        build_id: plan.build_id.clone(),
-        version: plan.version.clone(),
-        language: plan.language.clone(),
-        installed_at: Utc::now(),
-    };
-    tokio::fs::write(dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
-    installed::add_manual_install(&dir).await?.ok_or(Error::NoGameInfo(dir))
+    Ok(())
 }
 
 /// For files of one chunk up to [`VERIFY_BELOW`], whether the file on disk
@@ -720,19 +806,51 @@ pub struct UpdateInfo {
     pub id: u64,
     pub current_version: String,
     pub new_version: String,
+    /// Owned DLC that isn't installed yet (names); installed by updating.
+    pub new_dlc: Vec<String>,
 }
 
-/// Whether a newer public build exists for a game galaxy-rs installed.
-/// `None` if it's up to date or wasn't installed by galaxy-rs.
-pub async fn check_update(http: &reqwest::Client, game: &InstalledGame) -> Result<Option<UpdateInfo>> {
+/// DLC product ids installed in a folder: from galaxy-rs's record, plus any
+/// `goggame-<id>.info` other than the base game's.
+fn installed_dlc(dir: &Path, base: u64, record: &InstallRecord) -> HashSet<u64> {
+    let mut ids: HashSet<u64> = record.dlc.iter().copied().collect();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name.strip_prefix("goggame-").and_then(|n| n.strip_suffix(".info")).and_then(|n| n.parse().ok()) {
+            if id != base {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Whether a game galaxy-rs installed has a newer public build, or owned DLC
+/// that isn't installed. `None` if neither (or it wasn't installed by galaxy-rs).
+pub async fn check_update(http: &reqwest::Client, game: &InstalledGame, owned: &HashSet<u64>) -> Result<Option<UpdateInfo>> {
     let Some(record) = read_record(&game.path).filter(|r| r.product_id == game.id) else {
         return Ok(None);
     };
     let latest = newest(builds(http, game.id).await?, game.id)?;
-    Ok((latest.build_id != record.build_id).then_some(UpdateInfo {
+    let new_build = latest.build_id != record.build_id;
+    let new_version = latest.version_name.clone();
+    let have = installed_dlc(&game.path, game.id, &record);
+    let new_dlc: Vec<String> = if owned.is_empty() {
+        Vec::new()
+    } else {
+        plan_build(http, game.id, latest, owned, &record.language)
+            .await?
+            .dlc
+            .into_iter()
+            .filter(|(id, _)| !have.contains(id))
+            .map(|(_, name)| name)
+            .collect()
+    };
+    Ok((new_build || !new_dlc.is_empty()).then_some(UpdateInfo {
         id: game.id,
         current_version: record.version,
-        new_version: latest.version_name,
+        new_version,
+        new_dlc,
     }))
 }
 
@@ -876,6 +994,34 @@ mod tests {
         assert_eq!(ids, ["1-cs-CZ,en-US,ko-KR", "1-en-US"]);
         let (chosen, _) = choose_depots(&depots, "1", &HashSet::new(), "fr-FR");
         assert_eq!(chosen.iter().filter(|d| d.is_gog_depot).count(), 1);
+    }
+
+    #[test]
+    fn finds_installed_dlc() {
+        let dir = std::env::temp_dir().join(format!("galaxy-rs-dlc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["goggame-1.info", "goggame-2.info", "goggame-1.hashdb", "goggame-x.info"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        let record = InstallRecord {
+            product_id: 1,
+            build_id: "b".into(),
+            version: "v".into(),
+            language: "en-US".into(),
+            installed_at: Utc::now(),
+            dependencies: None,
+            dlc: vec![3],
+        };
+        let found = installed_dlc(&dir, 1, &record);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [2, 3].into());
+    }
+
+    #[test]
+    fn reads_records_from_older_versions() {
+        let old = r#"{"product_id":1,"build_id":"b","version":"v","language":"en-US","installed_at":"2026-10-30T00:00:00Z"}"#;
+        let r: InstallRecord = serde_json::from_str(old).unwrap();
+        assert!(r.dependencies.is_none() && r.dlc.is_empty());
     }
 
     #[test]
