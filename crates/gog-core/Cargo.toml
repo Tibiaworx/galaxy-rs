@@ -5,10 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 dirs.workspace = true
+filetime.workspace = true
+flate2.workspace = true
+futures.workspace = true
+md5.workspace = true
+sysinfo.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true

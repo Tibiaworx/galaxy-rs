@@ -22,6 +22,21 @@ pub enum Error {
 
     #[error("could not determine a config directory for this platform")]
     NoConfigDir,
+
+    #[error("game {0} has no Galaxy (v2) Windows build")]
+    NoBuild(u64),
+
+    #[error("game {0} is not installed")]
+    NotInstalled(u64),
+
+    #[error("game has no launch task")]
+    NoPlayTask,
+
+    #[error("unknown save path variable <?{0}?>")]
+    UnknownPathVariable(String),
+
+    #[error("could not find the {0} folder")]
+    MissingFolder(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

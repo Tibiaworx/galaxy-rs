@@ -11,7 +11,7 @@
     <div class="brand">galaxy<span>-rs</span></div>
     <nav>
       <button class="nav-item active" data-view="library">Owned games</button>
-      <button class="nav-item" disabled title="Coming later">Installed</button>
+      <button class="nav-item" data-view="installed">Installed</button>
       <button class="nav-item" disabled title="Coming later">Downloads</button>
     </nav>
     <div class="account">
@@ -22,14 +22,24 @@
 
   <main>
     <header class="toolbar">
-      <h1>Owned games <span id="count" class="muted"></span></h1>
-      <input id="search" type="search" placeholder="Search library" autocomplete="off">
+      <h1><span id="view-title">Owned games</span> <span id="count" class="muted"></span></h1>
+      <input id="search" type="search" placeholder="Search" autocomplete="off">
+      <button id="add-btn" class="btn ghost" hidden>Add game folder</button>
       <button id="refresh-btn" class="btn ghost" title="Refresh">&#x21bb;</button>
     </header>
 
     <section id="status" class="status"></section>
     <section id="grid" class="grid"></section>
+    <section id="installed" class="list" hidden></section>
   </main>
+
+  <div id="modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h2 id="modal-title"></h2>
+      <div id="modal-body"></div>
+      <div id="modal-buttons" class="modal-buttons"></div>
+    </div>
+  </div>
 
   <script src="main.js"></script>
 </body>

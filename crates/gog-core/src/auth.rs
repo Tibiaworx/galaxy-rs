@@ -91,24 +91,51 @@ impl AuthClient {
 
     /// Exchange the authorization code from the redirect for tokens.
     pub async fn exchange_code(&self, code: &str) -> Result<Tokens> {
-        self.token_request(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", REDIRECT_URI),
-        ])
+        self.token_request(
+            CLIENT_ID,
+            CLIENT_SECRET,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", REDIRECT_URI),
+            ],
+        )
         .await
     }
 
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
-        self.token_request(&[("grant_type", "refresh_token"), ("refresh_token", refresh_token)])
-            .await
+        self.token_request(
+            CLIENT_ID,
+            CLIENT_SECRET,
+            &[("grant_type", "refresh_token"), ("refresh_token", refresh_token)],
+        )
+        .await
     }
 
-    async fn token_request(&self, params: &[(&str, &str)]) -> Result<Tokens> {
+    /// Get a token for a specific game's client (needed for its cloud storage),
+    /// using the user's main refresh token.
+    pub async fn game_token(
+        &self,
+        game: &crate::content::GameCredentials,
+        refresh_token: &str,
+    ) -> Result<Tokens> {
+        self.token_request(
+            &game.client_id,
+            &game.client_secret,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("without_new_session", "1"),
+            ],
+        )
+        .await
+    }
+
+    async fn token_request(&self, client_id: &str, client_secret: &str, params: &[(&str, &str)]) -> Result<Tokens> {
         let resp = self
             .http
             .get(TOKEN_URL)
-            .query(&[("client_id", CLIENT_ID), ("client_secret", CLIENT_SECRET)])
+            .query(&[("client_id", client_id), ("client_secret", client_secret)])
             .query(params)
             .send()
             .await?;

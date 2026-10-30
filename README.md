@@ -15,9 +15,11 @@ equally well on **Linux** and Windows.
 | Log in with your GOG account (OAuth, incl. 2FA) | ✅ Working |
 | Remember login, auto-refresh tokens | ✅ Working |
 | Owned-games library with covers, search, platform info | ✅ Working |
+| Detect installed games (GOG Galaxy installs + added folders) | ✅ Working |
+| Cloud saves, synced before launch and after exit like Galaxy | ✅ Working |
+| Launch games (waits for launcher + child processes) | ✅ Windows; Linux via `wine` (basic) |
 | Download / install / update games (v2 depots) | 🚧 Next |
-| Launch Windows games on Linux via Wine/Proton | 📋 Planned |
-| Cloud saves | 📋 Planned |
+| Proper Wine/Proton prefix management on Linux | 📋 Planned |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
 
 ## How it works
@@ -28,7 +30,11 @@ galaxy-rs/
 │   ├── gog-core/      Rust library: all GOG logic, no UI
 │   │   ├── auth.rs    OAuth2 login + token refresh (auth.gog.com)
 │   │   ├── library.rs Owned games (embed.gog.com, paginated)
-│   │   └── store.rs   Saves the login to the config dir
+│   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
+│   │   ├── content.rs Build manifests → each game's own client id/secret
+│   │   ├── saves/     Cloud saves: locations, cloud storage API, sync engine
+│   │   ├── launch.rs  Starts a game and waits until it has really exited
+│   │   └── store.rs   Login, sync state and backups in the config dir
 │   └── gog-cli/       `galaxy-rs` command-line tool built on gog-core
 └── app/
     ├── src-tauri/     Tauri desktop app (Rust side, exposes gog-core as commands)
@@ -46,6 +52,38 @@ galaxy-rs/
 - **Library.** Fetched from `embed.gog.com/account/getFilteredProducts` and sorted by
   title. Cover art comes from GOG's image CDN.
 
+### Cloud saves
+
+Works the same way as GOG Galaxy, and uses the same cloud storage, so saves move
+freely between galaxy-rs and the official client on other machines.
+
+1. **Where are the saves?** Each game's Galaxy config
+   (`remote-config.gog.com/components/galaxy_client/clients/<client id>`) lists its save
+   folders as templates such as `<?DOCUMENTS?>\The Witcher 3`. These are resolved to
+   real folders: your Windows known folders, or the matching folders inside a Wine
+   prefix on Linux (`$WINEPREFIX`, default `~/.wine`). Games that use the Galaxy SDK's
+   own storage save to `%LOCALAPPDATA%\GOG.com\Galaxy\Applications\<client id>\Storage\Shared\Files`.
+2. **Access.** Cloud storage only accepts a token issued to the *game's* client. Its
+   id and secret come from the game's build manifest (content-system.gog.com), and the
+   token is obtained with your normal login's refresh token.
+3. **Sync.** Files are stored at `cloudstorage.gog.com/v1/<user>/<client id>/<location>/<path>`,
+   gzip-compressed, the same way Galaxy stores them. After every sync, galaxy-rs
+   records a snapshot of each file (local MD5 + cloud hash) in
+   `galaxy-rs/saves/<game id>.json`. On the next sync, for each file:
+   - changed only locally → upload (or delete from cloud if deleted locally)
+   - changed only in the cloud → download (or delete locally)
+   - changed on both sides → if the contents are identical nothing happens, otherwise
+     it's a **conflict**: nothing is touched and you choose
+     *Use cloud saves* or *Use local saves*, as in Galaxy's dialog.
+4. **When.** Pressing **Play** syncs first, starts the game, waits until the game and
+   any processes it started from its install folder have exited, then syncs again.
+   **Sync saves** syncs on demand.
+5. **Safety.** Before a local save is overwritten or deleted, it is copied to
+   `galaxy-rs/saves/backups/<game id>/<timestamp>/`. The last 10 backups are kept.
+
+Uploads and downloads run 8 at a time; a first sync of ~60 Witcher 3 saves takes about 20 s,
+and later syncs about 1 s.
+
 Everything GOG-specific lives in `gog-core`, so the CLI and the desktop app share
 the same code. A future Linux-only front end could reuse it too.
 
@@ -53,13 +91,22 @@ the same code. A future Linux-only front end could reuse it too.
 
 ### Desktop app
 Download the installer from the **Releases** page, or build it yourself (below).
-Click **Log in**, sign in with GOG, and your library appears.
+Click **Log in**, sign in with GOG, and your library appears. The **Installed** tab
+lists games installed by GOG Galaxy (Windows) plus any folder you add with
+**Add game folder**. Use **Play** or **Sync saves** from there.
 
 ### CLI
 ```sh
 galaxy-rs login            # prints a URL; paste back the redirect URL after logging in
 galaxy-rs library          # table of owned games (W/M/L = Windows/macOS/Linux)
 galaxy-rs library --json   # same, as JSON
+galaxy-rs installed        # installed games
+galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)
+galaxy-rs save-info ID     # save folders + files in the cloud
+galaxy-rs sync ID          # sync saves (stops on conflict)
+galaxy-rs sync ID --dry-run            # show what would change
+galaxy-rs sync ID --keep local|cloud   # resolve a conflict
+galaxy-rs play ID          # sync, play, sync (like Galaxy)
 galaxy-rs logout
 ```
 

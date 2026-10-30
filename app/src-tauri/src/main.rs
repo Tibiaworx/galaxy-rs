@@ -1,15 +1,21 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use gog_core::{auth, store, AuthClient, Game, Session};
+use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport};
+use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session};
+use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{oneshot, Mutex};
 
 #[derive(Default)]
 struct AppState {
     session: Mutex<Option<Session>>,
+    /// Product ids of games currently running.
+    running: StdMutex<HashSet<u64>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -89,10 +95,93 @@ async fn library(state: State<'_, AppState>) -> CmdResult<Vec<Game>> {
     session.library().await.map_err(err)
 }
 
+#[tauri::command]
+async fn installed_games() -> CmdResult<Vec<InstalledGame>> {
+    installed::installed_games().await.map_err(err)
+}
+
+/// Let the user pick a game folder and remember it.
+#[tauri::command]
+async fn add_install(app: AppHandle) -> CmdResult<Option<InstalledGame>> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a GOG game folder")
+        .pick_folder(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.map_err(err)? else {
+        return Ok(None);
+    };
+    let dir = path.into_path().map_err(err)?;
+    match installed::add_manual_install(&dir).await.map_err(err)? {
+        Some(game) => Ok(Some(game)),
+        None => Err(format!("No GOG game found in {} (no goggame-*.info file).", dir.display())),
+    }
+}
+
+async fn find_game(id: u64) -> CmdResult<InstalledGame> {
+    installed::find_installed(id)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| format!("game {id} is not installed"))
+}
+
+#[derive(Serialize)]
+struct SaveInfo {
+    enabled: bool,
+    locations: Vec<saves::ResolvedLocation>,
+}
+
+#[tauri::command]
+async fn save_info(id: u64, state: State<'_, AppState>) -> CmdResult<SaveInfo> {
+    let game = find_game(id).await?;
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("not logged in")?;
+    let (_, config, locations) = saves::save_locations(session, &game, &PathContext::native())
+        .await
+        .map_err(err)?;
+    Ok(SaveInfo { enabled: config.enabled, locations })
+}
+
+#[tauri::command]
+async fn sync_saves(id: u64, resolution: Resolution, state: State<'_, AppState>) -> CmdResult<SyncReport> {
+    let game = find_game(id).await?;
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("not logged in")?;
+    let opts = SyncOptions { resolution, dry_run: false };
+    saves::sync_game(session, &game, &PathContext::native(), opts)
+        .await
+        .map_err(err)
+}
+
+/// Start the game; resolves once it (and anything it spawned) has exited.
+#[tauri::command]
+async fn play_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
+    let game = find_game(id).await?;
+    if !state.running.lock().unwrap().insert(id) {
+        return Err(format!("{} is already running", game.name));
+    }
+    let result = tokio::task::spawn_blocking(move || gog_core::launch::run_and_wait(&game)).await;
+    state.running.lock().unwrap().remove(&id);
+    result.map_err(err)?.map_err(err)
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![session_status, login, logout, library])
+        .invoke_handler(tauri::generate_handler![
+            session_status,
+            login,
+            logout,
+            library,
+            installed_games,
+            add_install,
+            save_info,
+            sync_saves,
+            play_game
+        ])
         .run(tauri::generate_context!())
         .expect("error while running galaxy-rs");
 }

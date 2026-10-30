@@ -14,20 +14,53 @@ fn tokens_path() -> Result<PathBuf> {
 }
 
 pub async fn load_tokens() -> Result<Option<Tokens>> {
-    match tokio::fs::read(tokens_path()?).await {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    read_json(&tokens_path()?).await
+}
+
+pub async fn save_tokens(tokens: &Tokens) -> Result<()> {
+    write_json(&tokens_path()?, tokens).await
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<Option<T>> {
+    match tokio::fs::read(path).await {
+        // Tolerate a UTF-8 BOM in case the file was edited by hand (e.g. PowerShell 5).
+        Ok(bytes) => Ok(Some(serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-pub async fn save_tokens(tokens: &Tokens) -> Result<()> {
-    let path = tokens_path()?;
+async fn write_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    tokio::fs::write(&path, serde_json::to_vec_pretty(tokens)?).await?;
+    tokio::fs::write(path, serde_json::to_vec_pretty(value)?).await?;
     Ok(())
+}
+
+pub async fn load_manual_installs() -> Result<Vec<PathBuf>> {
+    Ok(read_json(&config_dir()?.join("installs.json")).await?.unwrap_or_default())
+}
+
+pub async fn save_manual_installs(dirs: &[PathBuf]) -> Result<()> {
+    write_json(&config_dir()?.join("installs.json"), &dirs).await
+}
+
+fn sync_state_path(product_id: u64) -> Result<PathBuf> {
+    Ok(config_dir()?.join("saves").join(format!("{product_id}.json")))
+}
+
+pub async fn load_sync_state(product_id: u64) -> Result<crate::saves::SyncState> {
+    Ok(read_json(&sync_state_path(product_id)?).await?.unwrap_or_default())
+}
+
+pub async fn save_sync_state(product_id: u64, state: &crate::saves::SyncState) -> Result<()> {
+    write_json(&sync_state_path(product_id)?, state).await
+}
+
+/// Where local save files are copied before being overwritten or deleted.
+pub fn save_backup_dir(product_id: u64) -> Result<PathBuf> {
+    Ok(config_dir()?.join("saves").join("backups").join(product_id.to_string()))
 }
 
 pub async fn clear_tokens() -> Result<()> {
