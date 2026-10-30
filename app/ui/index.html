@@ -10,6 +10,7 @@
   <aside class="sidebar">
     <div class="brand">galaxy<span>-rs</span></div>
     <nav>
+      <button class="nav-item" data-view="store">Store</button>
       <button class="nav-item active" data-view="library">Owned games</button>
       <button class="nav-item" data-view="installed">Installed</button>
       <button class="nav-item" disabled title="Coming later">Downloads</button>
@@ -21,16 +22,27 @@
   </aside>
 
   <main>
-    <header class="toolbar">
+    <header id="toolbar" class="toolbar">
       <h1><span id="view-title">Owned games</span> <span id="count" class="muted"></span></h1>
+      <div id="store-sorts" class="tabs" hidden>
+        <button data-sort="trending">Trending</button>
+        <button data-sort="bestselling">Bestsellers</button>
+        <button data-sort="new">New</button>
+        <button data-sort="discounted">On sale</button>
+      </div>
       <input id="search" type="search" placeholder="Search" autocomplete="off">
       <button id="add-btn" class="btn ghost" hidden>Add game folder</button>
       <button id="refresh-btn" class="btn ghost" title="Refresh">&#x21bb;</button>
     </header>
 
     <section id="status" class="status"></section>
+    <section id="store" class="store" hidden>
+      <div id="store-grid" class="store-grid"></div>
+      <div class="more"><button id="more-btn" class="btn ghost" hidden>Load more</button></div>
+    </section>
     <section id="grid" class="grid"></section>
     <section id="installed" class="list" hidden></section>
+    <section id="product" class="product" hidden></section>
   </main>
 
   <div id="modal" class="modal-backdrop" hidden>

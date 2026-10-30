@@ -4,11 +4,13 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use gog_core::catalog::{self, CatalogPage, CatalogQuery, ProductDetails, Region};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport};
 use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
 
 #[derive(Default)]
@@ -16,6 +18,8 @@ struct AppState {
     session: Mutex<Option<Session>>,
     /// Product ids of games currently running.
     running: StdMutex<HashSet<u64>>,
+    /// Store country/currency, looked up once per login state.
+    region: Mutex<Option<Region>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -78,6 +82,7 @@ async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> 
     store::save_tokens(&tokens).await.map_err(err)?;
     let user_id = tokens.user_id.clone();
     *state.session.lock().await = Some(Session::new(tokens));
+    *state.region.lock().await = None;
     Ok(user_id)
 }
 
@@ -85,6 +90,7 @@ async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> 
 async fn logout(state: State<'_, AppState>) -> CmdResult<()> {
     store::clear_tokens().await.map_err(err)?;
     *state.session.lock().await = None;
+    *state.region.lock().await = None;
     Ok(())
 }
 
@@ -167,9 +173,52 @@ async fn play_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
     result.map_err(err)?.map_err(err)
 }
 
+async fn region(state: &AppState) -> Region {
+    let mut cached = state.region.lock().await;
+    if let Some(r) = cached.as_ref() {
+        return r.clone();
+    }
+    let token = match state.session.lock().await.as_mut() {
+        Some(s) => s.access_token().await.ok(),
+        None => None,
+    };
+    let http = gog_core::http_client();
+    // Fall back to US prices rather than failing the whole store.
+    let r = catalog::region(&http, token.as_deref()).await.unwrap_or_default();
+    *cached = Some(r.clone());
+    r
+}
+
+#[tauri::command]
+async fn store_catalog(query: CatalogQuery, state: State<'_, AppState>) -> CmdResult<CatalogPage> {
+    let region = region(&state).await;
+    catalog::catalog(&gog_core::http_client(), &region, &query).await.map_err(err)
+}
+
+#[tauri::command]
+async fn store_product(id: u64) -> CmdResult<ProductDetails> {
+    catalog::product(&gog_core::http_client(), id).await.map_err(err)
+}
+
+/// Open a GOG or YouTube page in the system browser. Anything else is refused,
+/// since links can come from store descriptions.
+#[tauri::command]
+fn open_external(url: String, app: AppHandle) -> CmdResult<()> {
+    let parsed = url::Url::parse(&url).map_err(err)?;
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = ["gog.com", "youtube.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+    if !matches!(parsed.scheme(), "https" | "http") || !allowed {
+        return Err(format!("not opening {url}"));
+    }
+    app.opener().open_url(parsed.as_str(), None::<&str>).map_err(err)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             session_status,
@@ -180,7 +229,10 @@ fn main() {
             add_install,
             save_info,
             sync_saves,
-            play_game
+            play_game,
+            store_catalog,
+            store_product,
+            open_external
         ])
         .run(tauri::generate_context!())
         .expect("error while running galaxy-rs");

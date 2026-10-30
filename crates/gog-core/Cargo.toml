@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ammonia.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 filetime.workspace = true

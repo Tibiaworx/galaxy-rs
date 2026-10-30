@@ -117,13 +117,15 @@ function renderLibrary() {
     ...shown.map((g) => {
       const cover = el("div", { className: "cover" });
       if (g.image) cover.style.backgroundImage = `url("${g.image}")`;
-      return el(
-        "div",
+      const card = el(
+        "button",
         { className: "card", title: g.title },
         cover,
         el("div", { className: "title", textContent: g.title }),
         el("div", { className: "platforms", textContent: platformText(g.platforms) })
       );
+      card.addEventListener("click", () => openProduct(g.id));
+      return card;
     })
   );
 
@@ -320,22 +322,343 @@ async function addInstall() {
   }
 }
 
+// ---------- Store ----------
+
+const store = { sort: "trending", page: 0, pages: 0, total: 0, items: [], seq: 0, loading: false, loaded: false };
+/** Every store tile seen so far, by id, so product pages can show its price. */
+const storeItems = new Map();
+let searchTimer = null;
+
+function priceNodes(p) {
+  if (p.coming_soon) return [el("span", { className: "price soon", textContent: "Coming soon" })];
+  if (!p.price) return [];
+  if (p.price.free) return [el("span", { className: "price", textContent: "Free" })];
+  const out = [];
+  if (p.price.discount) {
+    out.push(
+      el("span", { className: "discount", textContent: p.price.discount }),
+      el("span", { className: "base", textContent: p.price.base_price })
+    );
+  }
+  out.push(el("span", { className: "price", textContent: p.price.final_price }));
+  return out;
+}
+
+function storeCard(p, owned) {
+  const cover = el("div", { className: "cover" });
+  if (p.cover) cover.style.backgroundImage = `url("${p.cover}")`;
+  const price = owned ? [el("span", { className: "owned", textContent: "In library" })] : priceNodes(p);
+  const card = el(
+    "button",
+    { className: "store-card", title: p.title },
+    cover,
+    el("div", { className: "title", textContent: p.title }),
+    el("div", { className: "price-row" }, ...price)
+  );
+  card.addEventListener("click", () => openProduct(p.id));
+  return card;
+}
+
+function renderStore() {
+  const owned = new Set(games.map((g) => g.id));
+  $("store-grid").replaceChildren(...store.items.map((p) => storeCard(p, owned.has(p.id))));
+  $("more-btn").hidden = store.loading || store.page >= store.pages;
+  $("count").textContent = store.total ? `(${store.total.toLocaleString()})` : "";
+  document
+    .querySelectorAll("#store-sorts button")
+    .forEach((b) => b.classList.toggle("active", b.dataset.sort === store.sort && !query()));
+}
+
+/** Load the first page (reset) or the next one. Stale responses are dropped. */
+async function loadStore(reset) {
+  const seq = ++store.seq;
+  if (reset) {
+    Object.assign(store, { items: [], page: 0, pages: 0, total: 0 });
+    $("store").scrollTop = 0;
+  }
+  store.loading = true;
+  if (view === "store") {
+    setStatus(reset ? "Loading store…" : "");
+    renderStore();
+  }
+  try {
+    const page = await invoke("store_catalog", {
+      query: { search: $("search").value.trim() || null, sort: store.sort, page: store.page + 1 },
+    });
+    if (seq !== store.seq) return;
+    page.products.forEach((p) => storeItems.set(p.id, p));
+    store.items.push(...page.products);
+    Object.assign(store, { page: store.page + 1, pages: page.pages, total: page.total, loaded: true });
+    if (view === "store") setStatus(store.items.length ? "" : "Nothing in the store matches your search.");
+  } catch (e) {
+    if (seq === store.seq && view === "store") setStatus(`Couldn't load the store: ${e}`, true);
+  } finally {
+    if (seq === store.seq) {
+      store.loading = false;
+      if (view === "store") renderStore();
+    }
+  }
+}
+
+// ---------- Product page ----------
+
+let prevView = "library";
+let productSeq = 0;
+const OS_NAMES = { windows: "Windows", osx: "macOS", linux: "Linux" };
+
+function goBack() {
+  view = prevView;
+  render();
+}
+
+function backButton() {
+  const btn = el("button", { className: "back-btn", textContent: "← Back" });
+  btn.addEventListener("click", goBack);
+  return btn;
+}
+
+async function openExternal(url) {
+  try {
+    await invoke("open_external", { url });
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+function fmtDate(d) {
+  return d ? new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }) : "";
+}
+
+async function openProduct(id) {
+  if (view !== "product") prevView = view;
+  view = "product";
+  const seq = ++productSeq;
+  $("product").replaceChildren(backButton(), el("div", { className: "status", textContent: "Loading…" }));
+  render();
+  $("product").scrollTop = 0;
+  if (!installed.length) {
+    try {
+      installed = await invoke("installed_games");
+    } catch {
+      // Only used for the Play button.
+    }
+  }
+  try {
+    const p = await invoke("store_product", { id });
+    if (seq === productSeq) $("product").replaceChildren(...productPage(p));
+  } catch (e) {
+    if (seq === productSeq) {
+      $("product").replaceChildren(backButton(), el("div", { className: "status error", textContent: `Couldn't load this game: ${e}` }));
+    }
+  }
+}
+
+function productPage(p) {
+  const hero = el("div", { className: "hero" });
+  if (p.background) hero.style.backgroundImage = `url("${p.background}")`;
+  const year = p.release_date ? p.release_date.slice(0, 4) : "";
+  hero.append(
+    backButton(),
+    el(
+      "div",
+      { className: "hero-inner" },
+      el("h1", { textContent: p.title }),
+      el("div", { className: "hero-meta", textContent: [p.developers.join(", "), year].filter(Boolean).join(" · ") })
+    )
+  );
+
+  const desc = el("div", { className: "description" });
+  // Sanitized by gog-core before it gets here.
+  desc.innerHTML = p.description;
+
+  const main = el(
+    "div",
+    { className: "product-main" },
+    ...mediaViewer(p),
+    el("h2", { textContent: "About this game" }),
+    desc,
+    ...requirements(p),
+    p.copyrights ? el("p", { className: "copyright", textContent: p.copyrights }) : ""
+  );
+  const side = el("aside", { className: "product-side" }, buyBox(p), ...details(p));
+  return [hero, el("div", { className: "product-body" }, main, side)];
+}
+
+function mediaViewer(p) {
+  if (!p.screenshots.length && !p.videos.length) return [];
+  const big = el("img", { className: "media-big", alt: "" });
+  const strip = el("div", { className: "media-strip" });
+  const select = (thumb, shot) => {
+    big.src = shot.full;
+    strip.querySelectorAll(".active").forEach((n) => n.classList.remove("active"));
+    thumb.classList.add("active");
+  };
+  for (const v of p.videos) {
+    const t = el(
+      "button",
+      { className: "thumb video", title: "Watch on YouTube" },
+      el("img", { src: v.thumbnail, alt: "" }),
+      el("span", { className: "play-icon", textContent: "▶" })
+    );
+    t.addEventListener("click", () => openExternal(`https://www.youtube.com/watch?v=${v.youtube_id}`));
+    strip.append(t);
+  }
+  let first = null;
+  for (const s of p.screenshots) {
+    const t = el("button", { className: "thumb" }, el("img", { src: s.thumb, alt: "", loading: "lazy" }));
+    t.addEventListener("click", () => select(t, s));
+    strip.append(t);
+    if (!first) first = () => select(t, s);
+  }
+  first?.();
+  return [el("div", { className: "media" }, p.screenshots.length ? big : "", strip)];
+}
+
+function requirements(p) {
+  const systems = p.systems.filter((s) => s.minimum.length || s.recommended.length);
+  if (!systems.length) return [];
+  const tabs = el("div", { className: "tabs" });
+  const body = el("div");
+  const show = (s, btn) => {
+    tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+    const rec = s.recommended.length > 0;
+    const names = [...new Set([...s.minimum, ...s.recommended].map((r) => r.name))];
+    const value = (list, name) => list.find((r) => r.name === name)?.value ?? "";
+    body.replaceChildren(
+      el(
+        "table",
+        { className: "reqs" },
+        el("thead", {}, el("tr", {}, el("th"), el("th", { textContent: "Minimum" }), rec ? el("th", { textContent: "Recommended" }) : "")),
+        el(
+          "tbody",
+          {},
+          ...names.map((n) =>
+            el(
+              "tr",
+              {},
+              el("th", { textContent: n }),
+              el("td", { textContent: value(s.minimum, n) }),
+              rec ? el("td", { textContent: value(s.recommended, n) }) : ""
+            )
+          )
+        )
+      )
+    );
+  };
+  let first = null;
+  for (const s of systems) {
+    const b = el("button", { textContent: OS_NAMES[s.os] ?? s.os });
+    b.addEventListener("click", () => show(s, b));
+    tabs.append(b);
+    first ??= () => show(s, b);
+  }
+  first();
+  return [el("h2", { textContent: "System requirements" }), systems.length > 1 ? tabs : "", body];
+}
+
+function buyBox(p) {
+  const box = el("div", { className: "buybox" });
+  const inst = installed.find((g) => g.id === p.id);
+  const owned = inst || games.some((g) => g.id === p.id);
+  const item = storeItems.get(p.id);
+  const gogLink = (label, primary) => {
+    const b = el("button", { className: `btn big ${primary ? "" : "ghost"}`, textContent: label });
+    b.addEventListener("click", () => openExternal(p.store_link));
+    return b;
+  };
+
+  if (inst) {
+    const play = el("button", { className: "btn big", textContent: "Play", disabled: !userId || busy.has(inst.id) });
+    play.addEventListener("click", () => {
+      switchView("installed");
+      playGame(inst);
+    });
+    box.append(el("div", { className: "owned", textContent: "Installed" }), play);
+  } else if (owned) {
+    box.append(
+      el("div", { className: "owned", textContent: "In your library" }),
+      el("p", { className: "muted", textContent: "Installing from galaxy-rs is coming soon." })
+    );
+  } else {
+    if (item) box.append(el("div", { className: "price-row big" }, ...priceNodes(item)));
+    if (p.store_link && (p.available_for_sale || item?.coming_soon)) {
+      box.append(gogLink(item?.coming_soon ? "Pre-order on GOG.com" : "Buy on GOG.com", true));
+    } else {
+      box.append(el("p", { className: "muted", textContent: "Not sold separately." }));
+    }
+  }
+  if (p.store_link && (owned || !(p.available_for_sale || item?.coming_soon))) box.append(gogLink("View on GOG.com", false));
+  return box;
+}
+
+function details(p) {
+  const rows = [
+    ["Genre", p.tags.slice(0, 4).join(", ")],
+    ["Works on", p.systems.map((s) => OS_NAMES[s.os] ?? s.os).join(", ")],
+    ["Release date", fmtDate(p.release_date)],
+    ["Developer", p.developers.join(", ")],
+    ["Publisher", p.publisher],
+    ["Series", p.series],
+    ["Age rating", p.age_rating],
+    ["Features", p.features.join(", ")],
+  ].filter(([, v]) => v);
+  const out = [el("dl", { className: "details" }, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))];
+  if (p.languages.length) {
+    const mark = (on) => el("td", { className: "mark", textContent: on ? "✓" : "" });
+    out.push(
+      el("h3", { textContent: `Languages (${p.languages.length})` }),
+      el(
+        "table",
+        { className: "langs" },
+        el("thead", {}, el("tr", {}, el("th"), el("th", { textContent: "Audio" }), el("th", { textContent: "Text" }))),
+        el("tbody", {}, ...p.languages.map((l) => el("tr", {}, el("td", { textContent: l.name }), mark(l.audio), mark(l.text))))
+      )
+    );
+  }
+  return out;
+}
+
 // ---------- Views ----------
 
+const TITLES = { store: "Store", library: "Owned games", installed: "Installed" };
+
 function render() {
+  $("store").hidden = view !== "store";
   $("grid").hidden = view !== "library";
   $("installed").hidden = view !== "installed";
+  $("product").hidden = view !== "product";
+  $("toolbar").hidden = view === "product";
+  $("store-sorts").hidden = view !== "store";
   $("add-btn").hidden = view !== "installed";
-  $("view-title").textContent = view === "library" ? "Owned games" : "Installed";
-  if (view === "library") renderLibrary();
-  else renderInstalled();
+  $("view-title").textContent = TITLES[view] ?? "";
+  if (view === "store") renderStore();
+  else if (view === "library") renderLibrary();
+  else if (view === "installed") renderInstalled();
+  else setStatus("");
 }
 
 function switchView(next) {
   view = next;
+  $("search").value = "";
   document.querySelectorAll(".nav-item[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === next));
   render();
   if (next === "installed") loadInstalled();
+  if (next === "store" && !store.loaded) loadStore(true);
+}
+
+function onSearch() {
+  if (view !== "store") return render();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadStore(true), 350);
+}
+
+function refresh() {
+  if (view === "store") loadStore(true);
+  else if (view === "library") loadLibrary();
+  else {
+    syncStatus.clear();
+    loadInstalled();
+  }
 }
 
 async function onAuthClick() {
@@ -354,6 +677,9 @@ async function onAuthClick() {
       await loadLibrary();
       if (view === "installed") loadInstalled();
     }
+    // Store prices follow the account's country.
+    store.loaded = false;
+    if (view === "store") loadStore(true);
   } catch (e) {
     setStatus(String(e), true);
   } finally {
@@ -362,9 +688,27 @@ async function onAuthClick() {
 }
 
 $("auth-btn").addEventListener("click", onAuthClick);
-$("refresh-btn").addEventListener("click", () => (view === "library" ? loadLibrary() : (syncStatus.clear(), loadInstalled())));
+$("refresh-btn").addEventListener("click", refresh);
 $("add-btn").addEventListener("click", addInstall);
-$("search").addEventListener("input", render);
+$("search").addEventListener("input", onSearch);
+$("more-btn").addEventListener("click", () => loadStore(false));
+document.querySelectorAll("#store-sorts button").forEach((b) =>
+  b.addEventListener("click", () => {
+    store.sort = b.dataset.sort;
+    $("search").value = "";
+    loadStore(true);
+  })
+);
+// Links (e.g. in store descriptions) open in the browser, never inside the app.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[href]");
+  if (!a) return;
+  e.preventDefault();
+  if (/^https?:/i.test(a.href)) openExternal(a.href);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && view === "product" && $("modal").hidden) goBack();
+});
 document.querySelectorAll(".nav-item[data-view]").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 
 (async () => {

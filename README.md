@@ -15,6 +15,7 @@ equally well on **Linux** and Windows.
 | Log in with your GOG account (OAuth, incl. 2FA) | ✅ Working |
 | Remember login, auto-refresh tokens | ✅ Working |
 | Owned-games library with covers, search, platform info | ✅ Working |
+| Store: browse, search, sort, prices in your currency, product pages | ✅ Working (buying opens GOG.com) |
 | Detect installed games (GOG Galaxy installs + added folders) | ✅ Working |
 | Cloud saves, synced before launch and after exit like Galaxy | ✅ Working |
 | Launch games (waits for launcher + child processes) | ✅ Windows; Linux via `wine` (basic) |
@@ -30,6 +31,7 @@ galaxy-rs/
 │   ├── gog-core/      Rust library: all GOG logic, no UI
 │   │   ├── auth.rs    OAuth2 login + token refresh (auth.gog.com)
 │   │   ├── library.rs Owned games (embed.gog.com, paginated)
+│   │   ├── catalog.rs Store catalog + product pages (catalog.gog.com, api.gog.com)
 │   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
 │   │   ├── content.rs Build manifests → each game's own client id/secret
 │   │   ├── saves/     Cloud saves: locations, cloud storage API, sync engine
@@ -51,6 +53,14 @@ galaxy-rs/
   to-do list.
 - **Library.** Fetched from `embed.gog.com/account/getFilteredProducts` and sorted by
   title. Cover art comes from GOG's image CDN.
+
+- **Store.** The catalog comes from `catalog.gog.com/v1/catalog` (Trending, Bestsellers,
+  New, On sale, or search), priced for your account's country and currency
+  (`embed.gog.com/userData.json`). Product pages come from `api.gog.com/v2/games/<id>`:
+  screenshots, videos, description, system requirements, languages and details.
+  Store descriptions are publisher-written HTML, so they're sanitized (scripts, styles
+  and event handlers removed) before the UI shows them. **Buy on GOG.com** and any
+  links open in your browser; the app only opens gog.com and youtube.com addresses.
 
 ### Cloud saves
 
@@ -91,7 +101,8 @@ the same code. A future Linux-only front end could reuse it too.
 
 ### Desktop app
 Download the installer from the **Releases** page, or build it yourself (below).
-Click **Log in**, sign in with GOG, and your library appears. The **Installed** tab
+Click **Log in**, sign in with GOG, and your library appears. **Store** browses the GOG
+catalog; click any game, in the store or your library, to open its page. The **Installed** tab
 lists games installed by GOG Galaxy (Windows) plus any folder you add with
 **Add game folder**. Use **Play** or **Sync saves** from there.
 
@@ -107,6 +118,8 @@ galaxy-rs sync ID          # sync saves (stops on conflict)
 galaxy-rs sync ID --dry-run            # show what would change
 galaxy-rs sync ID --keep local|cloud   # resolve a conflict
 galaxy-rs play ID          # sync, play, sync (like Galaxy)
+galaxy-rs store [SEARCH]   # browse the store (--sort trending|bestselling|new|discounted, --page N, --json)
+galaxy-rs product ID       # a store product page (--json)
 galaxy-rs logout
 ```
 

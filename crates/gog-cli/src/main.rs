@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use gog_core::catalog::{self, CatalogQuery, Sort};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport, SyncStatus};
 use gog_core::{auth, installed, store, AuthClient, InstalledGame, Session};
 
@@ -47,6 +48,33 @@ enum Command {
     },
     /// Sync saves, play the game, then sync again (like Galaxy).
     Play { id: u64 },
+    /// Browse or search the GOG store.
+    Store {
+        /// Search text (omit to browse).
+        search: Option<String>,
+        #[arg(long, value_enum, default_value = "trending")]
+        sort: StoreSort,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a store product page.
+    Product {
+        id: u64,
+        /// Print JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StoreSort {
+    Trending,
+    Bestselling,
+    New,
+    Discounted,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -93,6 +121,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Play { id } => play(id).await,
+        Command::Store { search, sort, page, json } => {
+            let sort = match sort {
+                StoreSort::Trending => Sort::Trending,
+                StoreSort::Bestselling => Sort::Bestselling,
+                StoreSort::New => Sort::New,
+                StoreSort::Discounted => Sort::Discounted,
+            };
+            store_page(CatalogQuery { search, sort, page }, json).await
+        }
+        Command::Product { id, json } => product(id, json).await,
     }
 }
 
@@ -229,5 +267,55 @@ async fn play(id: u64) -> Result<()> {
 
     println!("Game exited. Syncing saves...");
     sync(&mut session, &game, SyncOptions::default()).await?;
+    Ok(())
+}
+
+async fn region() -> Result<catalog::Region> {
+    let http = gog_core::http_client();
+    let token = match Session::load().await? {
+        Some(mut s) => Some(s.access_token().await?),
+        None => None,
+    };
+    Ok(catalog::region(&http, token.as_deref()).await.unwrap_or_default())
+}
+
+async fn store_page(query: CatalogQuery, json: bool) -> Result<()> {
+    let region = region().await?;
+    let page = catalog::catalog(&gog_core::http_client(), &region, &query).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&page)?);
+        return Ok(());
+    }
+    for p in &page.products {
+        let price = match (&p.price, p.coming_soon) {
+            (_, true) => "soon".to_owned(),
+            (Some(pr), _) if pr.free => "free".to_owned(),
+            (Some(pr), _) => format!("{} {}", pr.final_price, pr.discount.as_deref().unwrap_or("")),
+            (None, _) => "-".to_owned(),
+        };
+        println!("{:>12}  {:<14}  {}", p.id, price.trim_end(), p.title);
+    }
+    println!("
+page {} of {} ({} products, {})", query.page, page.pages, page.total, region.country);
+    Ok(())
+}
+
+async fn product(id: u64, json: bool) -> Result<()> {
+    let p = catalog::product(&gog_core::http_client(), id).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&p)?);
+        return Ok(());
+    }
+    println!("{} ({})", p.title, p.id);
+    println!("  released:   {}", p.release_date.as_deref().unwrap_or("?"));
+    println!("  developer:  {}", p.developers.join(", "));
+    println!("  publisher:  {}", p.publisher.as_deref().unwrap_or("?"));
+    println!("  for sale:   {}", p.available_for_sale);
+    println!("  tags:       {}", p.tags.join(", "));
+    println!("  features:   {}", p.features.join(", "));
+    println!("  systems:    {}", p.systems.iter().map(|s| s.os.as_str()).collect::<Vec<_>>().join(", "));
+    println!("  languages:  {}", p.languages.len());
+    println!("  media:      {} screenshots, {} videos", p.screenshots.len(), p.videos.len());
+    println!("  store:      {}", p.store_link.as_deref().unwrap_or("?"));
     Ok(())
 }

@@ -4,6 +4,7 @@
 //! the official Galaxy client's code.
 
 pub mod auth;
+pub mod catalog;
 pub mod content;
 pub mod error;
 pub mod installed;
@@ -92,7 +93,7 @@ impl Session {
     }
 }
 
-pub(crate) fn http_client() -> reqwest::Client {
+pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("galaxy-rs/", env!("CARGO_PKG_VERSION")))
         .build()
