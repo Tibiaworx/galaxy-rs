@@ -219,10 +219,14 @@ pub async fn sync_game(
             .filter_map(|f| Some((f.name.strip_prefix(&prefix)?.to_owned(), f.clone())))
             .filter(|(rel, _)| !rel.is_empty())
             .collect();
+        // An empty (or missing) folder whose snapshot had files is far more
+        // likely a new or deleted prefix than a player deleting every save,
+        // so treat it as a first sync: download, never delete from the cloud.
         let snap = state
             .locations
             .get(&loc.name)
             .filter(|s| s.dir.as_ref().is_none_or(|d| *d == loc.path))
+            .filter(|s| !(local.is_empty() && !s.files.is_empty()))
             .map(|s| &s.files);
         let keys: BTreeSet<&String> = local
             .keys()

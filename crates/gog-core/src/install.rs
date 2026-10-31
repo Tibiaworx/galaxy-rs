@@ -924,14 +924,41 @@ pub fn read_record(dir: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(dir.join(MARKER)).ok()?).ok()
 }
 
-/// Delete a game galaxy-rs installed. Its Proton prefix (and so its local
-/// saves) is kept. Games installed some other way are never deleted.
-pub async fn uninstall(game: &InstalledGame) -> Result<()> {
+/// Delete a game galaxy-rs installed. Games installed some other way are
+/// never deleted. With `delete_prefix`, its Proton prefix (local saves,
+/// settings, installed runtimes) goes too, along with its save-sync
+/// snapshot, so a reinstall starts by downloading the cloud saves.
+pub async fn uninstall(game: &InstalledGame, delete_prefix: bool) -> Result<()> {
     if read_record(&game.path).is_none_or(|r| r.product_id != game.id) {
         return Err(Error::NotManaged(game.name.clone()));
     }
     tokio::fs::remove_dir_all(&game.path).await?;
-    installed::remove_manual_install(&game.path).await
+    installed::remove_manual_install(&game.path).await?;
+    if delete_prefix {
+        let prefix = crate::proton::compat_data_dir(game.id)?;
+        match tokio::fs::remove_dir_all(&prefix).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        store::clear_sync_state(game.id).await?;
+    }
+    Ok(())
+}
+
+/// Bytes used by a folder and everything in it (0 if it doesn't exist).
+pub fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => total += entry.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    total
 }
 
 /// Where new games go: the saved choice, else `~/Games/GOG`.

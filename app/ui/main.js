@@ -58,29 +58,44 @@ function query() {
 
 // ---------- Modal ----------
 
-/** Show a dialog; resolves with the clicked button's value (null on Escape). */
-function showModal(title, body, buttons) {
+/** Show a dialog; resolves with the clicked button's value (null on Escape).
+ *  With `countdown: { seconds, value }`, picks that button by itself when
+ *  time runs out (nobody may be there to tap, e.g. launched from Steam). */
+function showModal(title, body, buttons, { countdown } = {}) {
   $("modal-title").textContent = title;
   $("modal-body").replaceChildren(...body);
   return new Promise((resolve) => {
+    let timer = null;
     const close = (value) => {
+      clearInterval(timer);
       $("modal").hidden = true;
       document.removeEventListener("keydown", onKey);
       resolve(value);
     };
     const onKey = (e) => e.key === "Escape" && close(null);
     document.addEventListener("keydown", onKey);
-    $("modal-buttons").replaceChildren(
-      ...buttons.map((b) => {
-        const btn = el("button", { className: `btn ${b.primary ? "" : "ghost"}`, textContent: b.label });
-        btn.addEventListener("click", () => close(b.value));
-        return btn;
-      })
-    );
+    const nodes = buttons.map((b) => {
+      const btn = el("button", { className: `btn ${b.primary ? "" : "ghost"}`, textContent: b.label });
+      btn.addEventListener("click", () => close(b.value));
+      return btn;
+    });
+    $("modal-buttons").replaceChildren(...nodes);
+    if (countdown) {
+      const i = buttons.findIndex((b) => b.value === countdown.value);
+      let left = countdown.seconds;
+      const tick = () => {
+        if (i >= 0) nodes[i].textContent = `${buttons[i].label} (${left})`;
+        if (left-- <= 0) close(countdown.value);
+      };
+      tick();
+      timer = setInterval(tick, 1000);
+    }
     $("modal").hidden = false;
     $("modal-buttons").querySelector("button")?.focus();
   });
 }
+
+const inPlayMode = () => document.body.classList.contains("play-mode");
 
 function fmtTime(iso, exists) {
   if (!exists) return "deleted";
@@ -345,29 +360,70 @@ function renderDownloads() {
   setStatus(jobs.length ? "" : "No downloads. Install a game from its page in Owned games.");
 }
 
+function checkbox(label, checked, note) {
+  const input = el("input", { type: "checkbox", checked });
+  const row = el("label", { className: "check" }, input, el("span", {}, label, note ? el("small", { className: "muted", textContent: note }) : ""));
+  return [row, input];
+}
+
 async function confirmUninstall(g) {
-  const ok = await showModal(
-    `Uninstall ${g.name}?`,
-    [
-      el("p", {}, "This deletes ", el("code", { textContent: g.path }), "."),
-      el("p", { className: "muted", textContent: "Its Proton prefix, and so any local saves, are kept." }),
-    ],
-    [
-      { label: "Uninstall", value: true, primary: true },
-      { label: "Cancel", value: null },
-    ]
-  );
-  if (!ok) return;
+  let info = { prefix: null, prefix_size: 0, in_steam: false };
   try {
-    await invoke("uninstall_game", { id: g.id });
-    installs.delete(g.id);
-    updates.delete(g.id);
-    syncStatus.delete(g.id);
-    await loadInstalled();
-    setStatus(`${g.name} was uninstalled.`);
-  } catch (e) {
-    setGameStatus(g.id, `Couldn't uninstall: ${e}`, "error");
+    info = await invoke("uninstall_info", { id: g.id });
+  } catch {
+    // Offer the plain uninstall.
   }
+  const body = [el("p", {}, "This deletes ", el("code", { textContent: g.path }), ".")];
+  const [steamRow, steamBox] = checkbox("Remove it from Steam", true);
+  if (info.in_steam) body.push(steamRow);
+  const [prefixRow, prefixBox] = checkbox(
+    `Also delete its Proton prefix (${gib(info.prefix_size)})`,
+    false,
+    "Local saves, settings and installed runtimes. Cloud saves stay on GOG and come back if you reinstall."
+  );
+  if (info.prefix) body.push(prefixRow);
+  else body.push(el("p", { className: "muted", textContent: "Cloud saves stay on GOG." }));
+
+  const ok = await showModal(`Uninstall ${g.name}?`, body, [
+    { label: "Uninstall", value: true, primary: true },
+    { label: "Cancel", value: null },
+  ]);
+  if (!ok) return;
+  const args = {
+    id: g.id,
+    deletePrefix: Boolean(info.prefix && prefixBox.checked),
+    removeFromSteam: Boolean(info.in_steam && steamBox.checked),
+    restartSteam: false,
+  };
+  for (;;) {
+    try {
+      setGameStatus(g.id, args.restartSteam ? "Restarting Steam…" : "Uninstalling…");
+      await invoke("uninstall_game", args);
+      break;
+    } catch (e) {
+      if (String(e) === "steam-running") {
+        const restart = await showModal(
+          "Steam needs to restart",
+          [el("p", { textContent: "To remove the game from Steam, galaxy-rs will close Steam and start it again." })],
+          [
+            { label: "Restart Steam", value: "restart", primary: true },
+            { label: "Keep it in Steam", value: "keep" },
+            { label: "Cancel", value: null },
+          ]
+        );
+        if (!restart) return setGameStatus(g.id, "");
+        if (restart === "keep") args.removeFromSteam = false;
+        else args.restartSteam = true;
+        continue;
+      }
+      return setGameStatus(g.id, `Couldn't uninstall: ${e}`, "error");
+    }
+  }
+  installs.delete(g.id);
+  updates.delete(g.id);
+  syncStatus.delete(g.id);
+  await loadInstalled();
+  setStatus(`${g.name} was uninstalled.`);
 }
 
 /** Less common actions for an installed game. */
@@ -715,7 +771,8 @@ async function syncGame(game) {
   }
 }
 
-/** Like Galaxy: sync, play, and sync again once the game has exited. */
+/** Like Galaxy: sync, play, and sync again once the game has exited.
+ *  Resolves to "ok", "cancelled", "start-failed" or "sync-after-failed". */
 async function playGame(game) {
   busy.add(game.id);
   try {
@@ -732,10 +789,12 @@ async function playGame(game) {
           [
             { label: "Play anyway", value: true, primary: true },
             { label: "Cancel", value: false },
-          ]
+          ],
+          // Offline on a handheld: don't wait for a tap.
+          inPlayMode() ? { countdown: { seconds: 10, value: true } } : {}
         );
       }
-      if (!ok) return;
+      if (!ok) return "cancelled";
     }
 
     // First launch: install the redistributables the game needs (once per prefix).
@@ -748,18 +807,20 @@ async function playGame(game) {
       await invoke("play_game", { id: game.id });
     } catch (e) {
       setGameStatus(game.id, `Couldn't start the game: ${e}`, "error");
-      return;
+      return "start-failed";
     }
 
     if (cloud) {
       try {
         await syncWithPrompt(game);
       } catch (e) {
-        setGameStatus(game.id, `Sync after playing failed: ${e}`, "error");
+        setGameStatus(game.id, `Sync after playing failed: ${e}. Your saves will sync next time you play.`, "error");
+        return "sync-after-failed";
       }
     } else {
       setGameStatus(game.id, "Game closed");
     }
+    return "ok";
   } finally {
     busy.delete(game.id);
     renderInstalled();
@@ -1266,8 +1327,9 @@ async function playMode(id) {
       status.className = `play-status ${st.cls}`;
     }
   }, 200);
+  let result = "ok";
   if (userId) {
-    await playGame(game);
+    result = await playGame(game);
   } else {
     setGameStatus(id, "Getting ready…");
     await invoke("prepare_game", { id }).catch(() => null);
@@ -1280,10 +1342,28 @@ async function playMode(id) {
   }
   clearInterval(mirror);
   const st = syncStatus.get(id);
-  if (st?.cls === "error") {
-    status.textContent = st.text;
+  if (result === "start-failed") {
+    // Worth reading: stay open until the player closes it.
+    status.textContent = st?.text ?? "The game didn't start.";
     status.className = "play-status error";
     buttons.replaceChildren(quitButton());
+    return;
+  }
+  if (result === "sync-after-failed" || result === "cancelled") {
+    // Probably offline. Saves sync on the next launch, so don't hold Steam up.
+    status.textContent = st?.text ?? "";
+    status.className = "play-status warn";
+    let left = 8;
+    const quit = quitButton(`Close (${left})`);
+    buttons.replaceChildren(quit);
+    const t = setInterval(() => {
+      left -= 1;
+      quit.textContent = `Close (${left})`;
+      if (left <= 0) {
+        clearInterval(t);
+        invoke("quit");
+      }
+    }, 1000);
     return;
   }
   status.textContent = "Done. Closing…";

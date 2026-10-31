@@ -96,6 +96,14 @@ pub async fn save_sync_state(product_id: u64, state: &crate::saves::SyncState) -
     write_json(&sync_state_path(product_id)?, state).await
 }
 
+/// Forget a game's save-sync snapshot (its next sync is a first sync).
+pub async fn clear_sync_state(product_id: u64) -> Result<()> {
+    match tokio::fs::remove_file(sync_state_path(product_id)?).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Where local save files are copied before being overwritten or deleted.
 pub fn save_backup_dir(product_id: u64) -> Result<PathBuf> {
     Ok(config_dir()?.join("saves").join("backups").join(product_id.to_string()))

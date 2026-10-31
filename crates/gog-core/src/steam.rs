@@ -282,12 +282,78 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The launch script for a game's Steam shortcut.
+pub fn script_path(product_id: u64) -> Result<PathBuf> {
+    Ok(store::data_dir()?.join("steam").join(format!("{product_id}.sh")))
+}
+
+/// Whether galaxy-rs added this game to Steam (its launch script exists).
+pub fn has_shortcut(product_id: u64) -> bool {
+    script_path(product_id).is_ok_and(|p| p.is_file())
+}
+
+/// Remove a game's Steam shortcut, its artwork and its launch script.
+/// Steam must not be running. Returns how many shortcuts were removed.
+pub fn remove_shortcut(product_id: u64) -> Result<usize> {
+    if steam_running() {
+        return Err(Error::SteamRunning);
+    }
+    remove_shortcut_in(&user_config_dirs(), product_id)
+}
+
+/// [`remove_shortcut`] in the given `userdata/<account>/config` folders.
+pub fn remove_shortcut_in(configs: &[PathBuf], product_id: u64) -> Result<usize> {
+    let script = script_path(product_id)?;
+    let exe = format!("\"{}\"", script.display());
+    let mut removed = 0;
+    for config in configs {
+        let path = config.join("shortcuts.vdf");
+        let Ok(data) = std::fs::read(&path) else { continue };
+        let mut root = Vdf::parse(&data)?;
+        let Some(Vdf::Map(list)) = root.get_mut("shortcuts") else { continue };
+        let before = list.len();
+        let mut appids = Vec::new();
+        list.retain(|(_, s)| {
+            let ours = s.get("Exe").and_then(Vdf::str) == Some(exe.as_bytes());
+            if ours {
+                if let Some(Vdf::Int(id)) = s.get("appid") {
+                    appids.push(*id);
+                }
+            }
+            !ours
+        });
+        if list.len() == before {
+            continue;
+        }
+        removed += before - list.len();
+        // Entries are keyed "0", "1", …; keep them in sequence.
+        for (i, (key, _)) in list.iter_mut().enumerate() {
+            *key = i.to_string().into_bytes();
+        }
+        std::fs::write(config.join("shortcuts.vdf.galaxy-rs.bak"), &data)?;
+        let tmp = config.join("shortcuts.vdf.galaxy-rs.tmp");
+        std::fs::write(&tmp, root.to_bytes())?;
+        std::fs::rename(&tmp, &path)?;
+        for id in appids {
+            for name in [format!("{id}p.jpg"), format!("{id}.jpg"), format!("{id}_hero.jpg"), format!("{id}_logo.png")] {
+                let _ = std::fs::remove_file(config.join("grid").join(name));
+            }
+        }
+    }
+    match std::fs::remove_file(&script) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    Ok(removed)
+}
+
 /// Write the launch script Steam runs. `launcher` is the command that plays
 /// a game, e.g. `["/path/galaxy-rs.AppImage", "--play"]`; the id is appended.
 pub fn write_script(game: &InstalledGame, launcher: &[String]) -> Result<PathBuf> {
-    let dir = store::data_dir()?.join("steam");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.sh", game.id));
+    let path = script_path(game.id)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let command: Vec<String> = launcher.iter().map(|a| sh_quote(a)).collect();
     let script = format!(
         "#!/bin/sh\n\
@@ -487,6 +553,40 @@ mod tests {
         assert!(id & 0x8000_0000 != 0);
         assert_eq!(id, shortcut_appid("\"/x/1.sh\"", "Game"));
         assert_ne!(id, shortcut_appid("\"/x/2.sh\"", "Game"));
+    }
+
+    #[tokio::test]
+    async fn adding_then_removing_leaves_shortcuts_as_they_were() {
+        let config = std::env::temp_dir().join(format!("galaxy-rs-steam-{}", std::process::id()));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("shortcuts.vdf"), sample()).unwrap();
+        let game = InstalledGame {
+            id: 999_999_001,
+            name: "Test Game".into(),
+            path: "/games/test".into(),
+            client_id: None,
+            play_tasks: Vec::new(),
+            source: crate::installed::InstallSource::Manual,
+            managed: true,
+        };
+        let configs = [config.clone()];
+        let http = reqwest::Client::new();
+        let added = add_shortcut_in(&configs, &http, &game, &["/bin/galaxy".into(), "--play".into()], &Artwork::default())
+            .await
+            .unwrap();
+        // Adding again updates the same entry.
+        add_shortcut_in(&configs, &http, &game, &["/bin/galaxy".into(), "--play".into()], &Artwork::default()).await.unwrap();
+        let vdf = Vdf::parse(&std::fs::read(config.join("shortcuts.vdf")).unwrap()).unwrap();
+        let Some(Vdf::Map(list)) = vdf.get("shortcuts") else { panic!("no shortcuts") };
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].1.get("appid"), Some(&Vdf::Int(added.appid)));
+        assert!(added.script.is_file());
+
+        assert_eq!(remove_shortcut_in(&configs, game.id).unwrap(), 1);
+        let after = std::fs::read(config.join("shortcuts.vdf")).unwrap();
+        std::fs::remove_dir_all(&config).unwrap();
+        assert_eq!(after, sample());
+        assert!(!added.script.exists());
     }
 
     #[test]

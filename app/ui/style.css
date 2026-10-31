@@ -418,3 +418,6 @@ body.play-mode .sidebar { display: none; }
   .play-buttons { justify-content: center; }
 }
 .modal .field { display: flex; align-items: center; gap: 10px; }
+.modal .check { display: flex; gap: 10px; align-items: flex-start; margin: 10px 0; cursor: pointer; }
+.modal .check input { margin-top: 3px; }
+.modal .check small { display: block; margin-top: 2px; }

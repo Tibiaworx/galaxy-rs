@@ -337,14 +337,65 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-/// Delete a game galaxy-rs installed (its prefix and saves are kept).
+#[derive(Serialize)]
+struct UninstallInfo {
+    /// The game's Proton prefix, if it has one.
+    prefix: Option<PathBuf>,
+    prefix_size: u64,
+    /// galaxy-rs added it to Steam.
+    in_steam: bool,
+}
+
+/// What uninstalling a game could also remove.
 #[tauri::command]
-async fn uninstall_game(id: u64, state: State<'_, AppState>) -> CmdResult<()> {
+async fn uninstall_info(id: u64) -> CmdResult<UninstallInfo> {
+    let prefix = proton::compat_data_dir(id).map_err(err)?;
+    let (prefix, prefix_size) = if prefix.is_dir() {
+        let p = prefix.clone();
+        let size = tokio::task::spawn_blocking(move || install::dir_size(&p)).await.map_err(err)?;
+        (Some(prefix), size)
+    } else {
+        (None, 0)
+    };
+    Ok(UninstallInfo { prefix, prefix_size, in_steam: gog_core::steam::has_shortcut(id) })
+}
+
+/// Delete a game galaxy-rs installed; optionally its Proton prefix (local
+/// saves and settings) and its Steam shortcut. Removing the shortcut needs
+/// Steam closed: if it's running this fails with "steam-running" unless
+/// `restart_steam`.
+#[tauri::command]
+async fn uninstall_game(
+    id: u64,
+    delete_prefix: bool,
+    remove_from_steam: bool,
+    restart_steam: bool,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    use gog_core::steam;
+
     let game = find_game(id).await?;
     if state.running.lock().unwrap().contains(&id) {
         return Err(format!("{} is running", game.name));
     }
-    install::uninstall(&game).await.map_err(err)
+    let mut restarted = false;
+    if remove_from_steam && steam::has_shortcut(id) {
+        if steam::steam_running() {
+            if !restart_steam {
+                return Err("steam-running".into());
+            }
+            if !steam::shutdown_steam(std::time::Duration::from_secs(45)).await.map_err(err)? {
+                return Err("Steam didn't close. Exit it from its menu (Steam > Exit) and try again.".into());
+            }
+            restarted = true;
+        }
+        let removed = steam::remove_shortcut(id).map_err(err);
+        if restarted {
+            let _ = steam::start_steam();
+        }
+        removed?;
+    }
+    install::uninstall(&game, delete_prefix).await.map_err(err)
 }
 
 #[tauri::command]
@@ -569,6 +620,7 @@ fn main() {
             install_game,
             cancel_install,
             uninstall_game,
+            uninstall_info,
             check_updates,
             prepare_game,
             update_game,

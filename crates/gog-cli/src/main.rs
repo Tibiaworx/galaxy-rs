@@ -77,8 +77,15 @@ enum Command {
         #[arg(long, hide = true)]
         config_dir: Option<PathBuf>,
     },
-    /// Delete a game installed by galaxy-rs (its Proton prefix and saves are kept).
-    Uninstall { id: u64 },
+    /// Delete a game installed by galaxy-rs, and its Steam shortcut if it has one.
+    Uninstall {
+        id: u64,
+        /// Also delete its Proton prefix (local saves, settings, runtimes).
+        #[arg(long)]
+        delete_prefix: bool,
+    },
+    /// Remove a game's Steam shortcut (Steam must be closed).
+    SteamRemove { id: u64 },
     /// Show or set the folder new games are installed into.
     InstallDir { dir: Option<PathBuf> },
     /// List installed games.
@@ -218,10 +225,27 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Uninstall { id } => {
+        Command::Uninstall { id, delete_prefix } => {
             let game = installed_game(id).await?;
-            gog_core::install::uninstall(&game).await?;
+            if gog_core::steam::has_shortcut(id) {
+                match gog_core::steam::remove_shortcut(id) {
+                    Ok(_) => println!("Removed {} from Steam.", game.name),
+                    Err(gog_core::Error::SteamRunning) => {
+                        println!("Steam is running, so its shortcut was kept: close Steam and run `galaxy-rs steam-remove {id}`.")
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            gog_core::install::uninstall(&game, delete_prefix).await?;
             println!("Uninstalled {} (deleted {}).", game.name, game.path.display());
+            if delete_prefix {
+                println!("Deleted its Proton prefix.");
+            }
+            Ok(())
+        }
+        Command::SteamRemove { id } => {
+            let n = gog_core::steam::remove_shortcut(id)?;
+            println!("Removed {n} shortcut(s).");
             Ok(())
         }
         Command::InstallDir { dir } => {

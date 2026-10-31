@@ -98,6 +98,9 @@ freely between galaxy-rs and the official client on other machines.
    **Sync saves** syncs on demand.
 5. **Safety.** Before a local save is overwritten or deleted, it is copied to
    `galaxy-rs/saves/backups/<game id>/<timestamp>/`. The last 10 backups are kept.
+   A save folder that is empty or missing while the last sync saw files there (a new or
+   deleted prefix, a moved Wine prefix) is treated as a first sync: files are downloaded
+   from the cloud and nothing is deleted there.
 
 Uploads and downloads run 8 at a time; a first sync of ~60 Witcher 3 saves takes about 20 s,
 and later syncs about 1 s.
@@ -122,7 +125,9 @@ Installs use GOG's content system, like Galaxy:
 4. Games go into `~/Games/GOG/<game>` by default (**Change folder…** in the install dialog,
    or `galaxy-rs install-dir PATH`). A `.galaxy-rs-install.json` file marks the folder as
    installed by galaxy-rs. Only such folders can be **uninstalled** (deleted) from the app.
-   Uninstalling keeps the game's Proton prefix, and with it any local saves.
+   Uninstalling also removes the game's Steam shortcut, launch script and artwork (offering
+   to restart Steam if it's running), and can delete its Proton prefix (local saves,
+   settings, runtimes; `--delete-prefix` in the CLI). Cloud saves stay on GOG.
 
 In the app: open a game from **Owned games** and press **Install**. Progress shows on the
 game page, its library cover and in **Downloads**. Once it's installed, choose the Proton
@@ -169,6 +174,10 @@ puts it in Game Mode like any other game.
   shortcuts are left as they are. Adding the same game again updates its shortcut.
 - In Game Mode, gamescope finds the game's window by the `SteamGameId` Steam sets, so
   galaxy-rs passes it through unchanged and gives Proton the game's id in `SteamAppId`.
+- **Offline** (no network on the go), play mode doesn't wait for a tap: if the save sync
+  fails it starts the game anyway after 10 seconds, and if the sync after playing fails it
+  closes after 8 seconds. Saves sync the next time you play online. A save *conflict*
+  still asks, since that's a real choice.
 - On the Deck, use the AppImage and add games from Desktop Mode. If you move the AppImage,
   add the game again so the script points to the new location.
 
@@ -223,13 +232,14 @@ galaxy-rs library          # table of owned games (W/M/L = Windows/macOS/Linux)
 galaxy-rs library --json   # same, as JSON
 galaxy-rs library --sort purchased|released|rating|title
 galaxy-rs install ID       # download + install (--dir ROOT, --lang de-DE, --dry-run); Ctrl-C, re-run to resume
-galaxy-rs uninstall ID     # delete a game galaxy-rs installed (prefix + saves kept)
+galaxy-rs uninstall ID     # delete a game galaxy-rs installed + its Steam shortcut (--delete-prefix)
 galaxy-rs install-dir [DIR]            # show / set where games are installed
 galaxy-rs updates          # installed games with a newer build
 galaxy-rs update ID        # update (downloads only what changed; Ctrl-C, re-run to resume)
 galaxy-rs verify ID        # check a galaxy-rs install's files
 galaxy-rs redist ID        # install the game's redistributables into its prefix now (--force: redo)
 galaxy-rs steam-add ID     # add to Steam as a non-Steam game (Steam must be closed)
+galaxy-rs steam-remove ID  # remove its Steam shortcut (Steam must be closed)
 galaxy-rs installed        # installed games
 galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)
 galaxy-rs save-info ID     # save folders + files in the cloud
