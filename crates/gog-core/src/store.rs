@@ -57,6 +57,12 @@ pub struct Settings {
     /// Where new games are installed (default `~/Games/GOG`).
     #[serde(default)]
     pub install_root: Option<PathBuf>,
+    /// Update games by themselves (default) rather than only telling the user.
+    #[serde(default)]
+    pub auto_update: Option<bool>,
+    /// Desktop notifications about game updates (default on).
+    #[serde(default)]
+    pub notifications: Option<bool>,
 }
 
 pub async fn load_settings() -> Result<Settings> {

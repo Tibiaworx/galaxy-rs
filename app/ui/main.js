@@ -15,8 +15,12 @@ let runners = null;
 /** Installs started this session, by id: { name, image, state, progress, error }.
  *  state: "running" | "done" | "failed" | "cancelled". */
 const installs = new Map();
-/** Available updates by game id: { current_version, new_version }. */
+/** Available updates by game id: { current_version, new_version, new_dlc }. */
 const updates = new Map();
+/** From app_settings: { auto_update, notifications }. */
+let settings = { auto_update: true, notifications: true };
+/** How often to look for game updates while the app is open. */
+const UPDATE_CHECK_EVERY = 6 * 60 * 60 * 1000;
 /** Owned-games sort order (see #lib-sort). */
 let librarySort = "title";
 try {
@@ -256,27 +260,210 @@ function updateText(u) {
   return parts.join(" · ");
 }
 
-async function runUpdate(game) {
+/** Update a game. Resolves to "done", "cancelled" or "failed". If it's
+ *  already updating, waits for that instead of starting another. */
+function runUpdate(game, { auto = false } = {}) {
+  const running = installs.get(game.id);
+  if (running?.state === "running" && running.promise) return running.promise;
   const u = updates.get(game.id);
   const image = coverFor(game.id);
-  installs.set(game.id, { name: game.name, image, state: "running", progress: null, error: null, kind: "update", version: u?.new_version });
-  updateInstallViews(game.id, true);
-  try {
-    await invoke("update_game", { id: game.id });
-    installs.set(game.id, { ...installs.get(game.id), state: "done" });
-    updates.delete(game.id);
-    setStatus(`${game.name} is updated${u ? ` to ${u.new_version}` : ""}.`);
-  } catch (e) {
-    const cancelled = String(e) === "cancelled";
-    installs.set(game.id, { ...installs.get(game.id), state: cancelled ? "cancelled" : "failed", error: cancelled ? null : String(e) });
+  const job = { name: game.name, image, state: "running", progress: null, error: null, kind: "update", version: u?.new_version };
+  job.promise = (async () => {
+    installs.set(game.id, job);
+    updateInstallViews(game.id, true);
+    let result;
+    try {
+      await invoke("update_game", { id: game.id });
+      Object.assign(job, { state: "done" });
+      updates.delete(game.id);
+      setStatus(`${game.name} is updated${u ? ` to ${u.new_version}` : ""}.`);
+      if (auto) notify(`${game.name} updated`, u && u.current_version !== u.new_version ? `Now on version ${u.new_version}.` : "New DLC installed.");
+      result = "done";
+    } catch (e) {
+      const cancelled = String(e) === "cancelled";
+      Object.assign(job, { state: cancelled ? "cancelled" : "failed", error: cancelled ? null : String(e) });
+      result = cancelled ? "cancelled" : "failed";
+    }
+    updateBadges();
+    updateInstallViews(game.id, true);
+    return result;
+  })();
+  return job.promise;
+}
+
+function notify(title, body) {
+  if (!settings.notifications) return;
+  invoke("notify", { title, body }).catch(() => {
+    // No notification daemon: the badges still show it.
+  });
+}
+
+/** Updates already announced: this session, plus earlier ones when storage allows. */
+const notified = new Set();
+try {
+  for (const k of JSON.parse(localStorage.getItem("notifiedUpdates") || "[]")) notified.add(k);
+} catch {
+  // Without storage, earlier sessions' updates may be announced again; harmless.
+}
+
+/** Notify about each update once. */
+function notifyNewUpdates(list) {
+  const key = (u) => `${u.id}:${u.new_version}:${u.new_dlc.join(",")}`;
+  const fresh = list.filter((u) => !notified.has(key(u)));
+  if (!fresh.length) return;
+  for (const u of fresh) notified.add(key(u));
+  const names = fresh.map((u) => installed.find((g) => g.id === u.id)?.name ?? `Game ${u.id}`);
+  if (!settings.auto_update) {
+    notify(
+      fresh.length === 1 ? `Update available for ${names[0]}` : `${fresh.length} game updates available`,
+      fresh.length === 1 ? updateText(fresh[0]) : names.join(", ")
+    );
   }
-  updateInstallViews(game.id, true);
+  try {
+    localStorage.setItem("notifiedUpdates", JSON.stringify([...notified].slice(-200)));
+  } catch {
+    // See above.
+  }
+}
+
+/** Sidebar count and library badges for available updates. */
+function updateBadges() {
+  const n = updates.size;
+  $("upd-count").hidden = !n;
+  $("upd-count").textContent = n ? String(n) : "";
+  if (view === "library") renderLibrary();
+}
+
+let checkingUpdates = false;
+/** Look for game updates; with automatic updates on, install them one by one. */
+async function refreshUpdates() {
+  if (checkingUpdates || !userId) return;
+  checkingUpdates = true;
+  try {
+    if (!installed.length) installed = await invoke("installed_games");
+    if (!installed.some((g) => g.managed)) return;
+    const list = await invoke("check_updates");
+    updates.clear();
+    for (const u of list) updates.set(u.id, u);
+    updateBadges();
+    if (view === "installed") renderInstalled();
+    notifyNewUpdates(list);
+    if (settings.auto_update) {
+      for (const u of list) {
+        const g = installed.find((x) => x.id === u.id);
+        // Not while it's being played or otherwise busy; next check gets it.
+        if (g && !busy.has(g.id)) await runUpdate(g, { auto: true });
+      }
+    }
+  } catch {
+    // Offline: try again at the next check.
+  } finally {
+    checkingUpdates = false;
+  }
+}
+
+/** Before playing: update first (or ask), so you don't start an old version.
+ *  Returns false if the player chose not to play. */
+async function updateBeforePlay(game) {
+  if (!game.managed) return true;
+  setGameStatus(game.id, "Checking for updates…");
+  let u = null;
+  try {
+    u = await invoke("check_update", { id: game.id });
+  } catch {
+    // Offline: play what's installed.
+  }
+  if (!u) {
+    updates.delete(game.id);
+    updateBadges();
+    return true;
+  }
+  updates.set(game.id, u);
+  const auto = settings.auto_update;
+  const go = await showModal(
+    auto ? `Updating ${game.name}` : `Update ${game.name}?`,
+    [el("p", { textContent: updateText(u) }), el("p", { className: "muted", textContent: auto ? "The update installs before the game starts." : "Updating first is recommended." })],
+    [
+      { label: "Update and play", value: true, primary: true },
+      { label: "Play without updating", value: false },
+    ],
+    // Launched from Steam: nobody may be there to answer. Follow the setting.
+    inPlayMode() ? { countdown: { seconds: auto ? 5 : 10, value: auto } } : auto ? { countdown: { seconds: 3, value: true } } : {}
+  );
+  if (go === null) return false;
+  if (!go) return true;
+  const result = await runUpdate(game);
+  if (result === "done") return true;
+  // A half-finished update can leave old and new files mixed.
+  const anyway = await showModal(
+    "The update didn't finish",
+    [el("p", { textContent: "The game may not start until the update is finished (Resume it in Downloads)." })],
+    [
+      { label: "Play anyway", value: true, primary: true },
+      { label: "Cancel", value: false },
+    ],
+    inPlayMode() ? { countdown: { seconds: 10, value: true } } : {}
+  );
+  return Boolean(anyway);
+}
+
+async function openSettings() {
+  let root = "";
+  try {
+    settings = await invoke("app_settings");
+    root = (await invoke("get_install_root")) ?? "";
+  } catch {
+    // Show what we have.
+  }
+  const mode = el(
+    "select",
+    { className: "select" },
+    el("option", { value: "auto", textContent: "Update automatically" }),
+    el("option", { value: "ask", textContent: "Ask before updating" })
+  );
+  mode.value = settings.auto_update ? "auto" : "ask";
+  const [notifyRow, notifyBox] = checkbox("Desktop notifications for game updates", settings.notifications);
+  const folder = el("code", { textContent: root });
+  const change = el("button", { className: "btn ghost", textContent: "Change…" });
+  change.addEventListener("click", async () => {
+    try {
+      const dir = await invoke("choose_install_root");
+      if (dir) folder.textContent = dir;
+    } catch (e) {
+      setStatus(`Couldn't change the install folder: ${e}`, true);
+    }
+  });
+  const ok = await showModal(
+    "Settings",
+    [
+      el("p", { className: "field" }, el("span", { textContent: "Game updates" }), mode),
+      notifyRow,
+      el("p", { className: "field" }, el("span", { textContent: "Install games in" }), folder, change),
+    ],
+    [
+      { label: "Save", value: true, primary: true },
+      { label: "Cancel", value: null },
+    ]
+  );
+  if (!ok) return;
+  settings = { auto_update: mode.value === "auto", notifications: notifyBox.checked };
+  try {
+    await invoke("set_app_settings", { autoUpdate: settings.auto_update, notifications: settings.notifications });
+    if (settings.auto_update) refreshUpdates();
+  } catch (e) {
+    setStatus(`Couldn't save settings: ${e}`, true);
+  }
 }
 
 /** Refresh whatever shows install state, cheaply (progress events are frequent). */
 function updateInstallViews(id, full = false) {
   const running = [...installs.values()].filter((j) => j.state === "running").length;
   $("dl-count").textContent = running ? `(${running})` : "";
+  // Updating right before playing: show progress where the game's status is.
+  const job = installs.get(id);
+  if (busy.has(id) && job?.kind === "update" && job.state === "running") {
+    setGameStatus(id, `Updating… ${progressText(job.progress)}`);
+  }
   if (view === "downloads") renderDownloads();
   else if (view === "library") {
     if (full) return renderLibrary();
@@ -517,6 +704,7 @@ const LIBRARY_SORTS = {
 function badgeText(id) {
   const job = installs.get(id);
   if (job?.state === "running") return job.progress?.total ? `${pct(job.progress)}%` : "Starting…";
+  if (updates.has(id)) return "Update";
   if (isInstalled(id)) return "Installed";
   return "";
 }
@@ -536,7 +724,8 @@ function renderLibrary() {
       const cover = el("div", { className: "cover" });
       if (g.image) cover.style.backgroundImage = `url("${g.image}")`;
       const badge = badgeText(g.id);
-      if (badge) cover.append(el("span", { className: `badge ${isInstalled(g.id) ? "ok" : ""}`, textContent: badge, dataset: { badge: g.id } }));
+      const badgeCls = updates.has(g.id) ? "warn" : isInstalled(g.id) ? "ok" : "";
+      if (badge) cover.append(el("span", { className: `badge ${badgeCls}`, textContent: badge, dataset: { badge: g.id } }));
       const card = el(
         "button",
         { className: "card", title: g.title },
@@ -698,17 +887,7 @@ async function loadInstalled() {
     return;
   }
   render();
-  if (installed.some((g) => g.managed)) {
-    invoke("check_updates")
-      .then((list) => {
-        updates.clear();
-        for (const u of list) updates.set(u.id, u);
-        if (view === "installed") renderInstalled();
-      })
-      .catch(() => {
-        // Offline: just don't show updates.
-      });
-  }
+  refreshUpdates();
   if (!userId) return;
   // Look up cloud-save support one game at a time (cheap, and keeps the UI responsive).
   for (const g of installed) {
@@ -776,6 +955,10 @@ async function syncGame(game) {
 async function playGame(game) {
   busy.add(game.id);
   try {
+    if (!(await updateBeforePlay(game))) {
+      setGameStatus(game.id, "");
+      return "cancelled";
+    }
     const cloud = syncStatus.get(game.id)?.cloud !== false;
     if (cloud) {
       let ok;
@@ -1225,6 +1408,7 @@ async function onAuthClick() {
 }
 
 $("auth-btn").addEventListener("click", onAuthClick);
+$("settings-btn").addEventListener("click", openSettings);
 $("refresh-btn").addEventListener("click", refresh);
 $("add-btn").addEventListener("click", addInstall);
 $("search").addEventListener("input", onSearch);
@@ -1378,8 +1562,13 @@ async function playMode(id) {
     setStatus(String(e), true);
     return;
   }
+  settings = await invoke("app_settings").catch(() => settings);
   const playId = await invoke("launch_request").catch(() => null);
   if (playId) return playMode(playId);
-  if (userId) loadLibrary();
-  else render();
+  if (userId) {
+    // Library first: update checks need to know which DLC you own.
+    await loadLibrary();
+    refreshUpdates();
+  } else render();
+  setInterval(refreshUpdates, UPDATE_CHECK_EVERY);
 })();

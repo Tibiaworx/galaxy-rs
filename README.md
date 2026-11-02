@@ -22,6 +22,7 @@ equally well on **Linux** and Windows.
 | Launch games (waits for launcher + child processes) | ✅ Windows; Linux via Proton (or Wine) |
 | Download / install / uninstall games (v2 depots, resumable, owned DLC) | ✅ Working |
 | Update installed games (only changed files), verify, install older builds | ✅ Working |
+| Automatic game updates (or ask first), update before play, notifications | ✅ Working |
 | Add games to Steam (Steam Deck), syncing GOG cloud saves around play | ✅ Working |
 | Choose install language; install owned DLC, incl. DLC bought later | ✅ Working |
 | Redistributables (VC++, PhysX, OpenAL, …) installed into prefixes on first launch | ✅ Working |
@@ -133,8 +134,21 @@ In the app: open a game from **Owned games** and press **Install**. Progress sho
 game page, its library cover and in **Downloads**. Once it's installed, choose the Proton
 version on the **Installed** tab and press **Play**.
 
-**Updates.** The **Installed** tab checks galaxy-rs installs for a newer public build and
-shows **Update**. An update compares the installed build's manifest with the new one:
+**Updates.** galaxy-rs looks for game updates (and newly bought DLC) when it starts and every
+6 hours while it's open. **Settings** chooses what happens next:
+
+- *Update automatically* (default): updates download by themselves, one game at a time
+  (not while you're playing it), with a desktop notification when each one is done.
+- *Ask before updating*: you get one notification per update, an **Update** badge on the
+  game's cover, a count on **Installed** in the sidebar, and an **Update** button.
+
+Pressing **Play** (or starting the game from Steam) checks that game first. With automatic
+updates it updates before the game starts (from Steam it says so for 5 seconds, so you can
+choose to play without updating); in ask mode it asks, and when started from Steam it plays
+without updating if nobody answers within 10 seconds. If an update doesn't finish, you're
+told the game may not start until it's resumed (in **Downloads**). Offline, it just plays.
+
+The **Installed** tab shows what's available on each game. An update compares the installed build's manifest with the new one:
 unchanged files are kept without being read, changed files are downloaded (or kept if an
 interrupted update already wrote them), and files the new build dropped are deleted. Only
 paths from the old manifest are ever deleted, so saves or mods in the folder are safe.

@@ -14,6 +14,7 @@ use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session}
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
 
@@ -146,6 +147,12 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
 }
 
+/// Where new games are installed.
+#[tauri::command]
+async fn get_install_root() -> CmdResult<PathBuf> {
+    install::install_root().await.map_err(err)
+}
+
 /// Let the user pick where new games are installed.
 #[tauri::command]
 async fn choose_install_root(app: AppHandle) -> CmdResult<Option<PathBuf>> {
@@ -225,11 +232,66 @@ fn token_source(app: &AppHandle) -> TokenSource {
     })
 }
 
+#[derive(Serialize)]
+struct AppSettings {
+    auto_update: bool,
+    notifications: bool,
+}
+
+#[tauri::command]
+async fn app_settings() -> CmdResult<AppSettings> {
+    let s = store::load_settings().await.map_err(err)?;
+    Ok(AppSettings { auto_update: s.auto_update.unwrap_or(true), notifications: s.notifications.unwrap_or(true) })
+}
+
+#[tauri::command]
+async fn set_app_settings(auto_update: bool, notifications: bool) -> CmdResult<()> {
+    let mut s = store::load_settings().await.map_err(err)?;
+    s.auto_update = Some(auto_update);
+    s.notifications = Some(notifications);
+    store::save_settings(&s).await.map_err(err)
+}
+
+/// Show a desktop notification (if the user hasn't turned them off).
+#[tauri::command]
+async fn notify(title: String, body: String, app: AppHandle) -> CmdResult<()> {
+    if store::load_settings().await.map_err(err)?.notifications == Some(false) {
+        return Ok(());
+    }
+    app.notification().builder().title(title).body(body).show().map_err(err)
+}
+
+/// Owned product ids, loading the library if it hasn't been yet (needed to
+/// spot newly bought DLC). Empty if not logged in or offline.
+async fn owned_ids(state: &AppState) -> HashSet<u64> {
+    let known = state.owned.lock().unwrap().clone();
+    if !known.is_empty() {
+        return known;
+    }
+    let mut guard = state.session.lock().await;
+    let Some(session) = guard.as_mut() else { return known };
+    let ids: HashSet<u64> = session.library().await.map(|l| l.into_iter().map(|g| g.id).collect()).unwrap_or_default();
+    *state.owned.lock().unwrap() = ids.clone();
+    ids
+}
+
+/// Whether one game has an update (or new DLC). `None` if not, or if it
+/// can't be checked (e.g. offline).
+#[tauri::command]
+async fn check_update(id: u64, state: State<'_, AppState>) -> CmdResult<Option<install::UpdateInfo>> {
+    let game = find_game(id).await?;
+    if !game.managed {
+        return Ok(None);
+    }
+    let owned = owned_ids(&state).await;
+    Ok(install::check_update(&gog_core::http_client(), &game, &owned).await.ok().flatten())
+}
+
 /// Games galaxy-rs installed that have a newer build.
 #[tauri::command]
 async fn check_updates(state: State<'_, AppState>) -> CmdResult<Vec<install::UpdateInfo>> {
     let http = gog_core::http_client();
-    let owned = state.owned.lock().unwrap().clone();
+    let owned = owned_ids(&state).await;
     let mut updates = Vec::new();
     for game in installed::installed_games().await.map_err(err)?.iter().filter(|g| g.managed) {
         // One game's failure (e.g. delisted) shouldn't hide the others.
@@ -594,6 +656,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState { play_request, ..Default::default() })
         .setup(move |app| {
             if play_request.is_some() {
@@ -617,11 +680,16 @@ fn main() {
             runner_options,
             install_info,
             choose_install_root,
+            get_install_root,
             install_game,
             cancel_install,
             uninstall_game,
             uninstall_info,
             check_updates,
+            check_update,
+            app_settings,
+            set_app_settings,
+            notify,
             prepare_game,
             update_game,
             add_to_steam,

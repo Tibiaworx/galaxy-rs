@@ -12,12 +12,13 @@
     <nav>
       <button class="nav-item" data-view="store">Store</button>
       <button class="nav-item active" data-view="library">Owned games</button>
-      <button class="nav-item" data-view="installed">Installed</button>
+      <button class="nav-item" data-view="installed">Installed <span id="upd-count" class="nav-badge" hidden></span></button>
       <button class="nav-item" data-view="downloads">Downloads <span id="dl-count" class="nav-count"></span></button>
     </nav>
     <div class="account">
       <span id="user-label">Not logged in</span>
       <button id="auth-btn" class="btn">Log in</button>
+      <button id="settings-btn" class="btn ghost">Settings</button>
     </div>
   </aside>
 
