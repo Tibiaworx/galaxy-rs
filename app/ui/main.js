@@ -286,10 +286,15 @@ async function runInstall(id, name, image, language = null, root = null) {
   updateInstallViews(id, true);
 }
 
+/** Updates that wait for the user even with automatic updates on. */
+const needsConfirmation = (u) => u.imported || u.unknown_build;
+
 function updateText(u) {
   const parts = [];
-  if (u.current_version !== u.new_version) parts.push(`Update available: ${u.current_version} → ${u.new_version}`);
+  if (u.unknown_build) parts.push(`Version unknown (${u.current_version}): can repair to ${u.new_version}`);
+  else if (u.current_version !== u.new_version) parts.push(`Update available: ${u.current_version} → ${u.new_version}`);
   if (u.new_dlc.length) parts.push(`New DLC: ${u.new_dlc.join(", ")}`);
+  if (u.imported && !u.unknown_build) parts.push("imported from GOG Galaxy: update when you're ready");
   return parts.join(" · ");
 }
 
@@ -345,11 +350,13 @@ function notifyNewUpdates(list) {
   const fresh = list.filter((u) => !notified.has(key(u)));
   if (!fresh.length) return;
   for (const u of fresh) notified.add(key(u));
-  const names = fresh.map((u) => installed.find((g) => g.id === u.id)?.name ?? `Game ${u.id}`);
-  if (!settings.auto_update) {
+  // With automatic updates, only the ones that wait for the user are announced.
+  const announce = settings.auto_update ? fresh.filter(needsConfirmation) : fresh;
+  const names = announce.map((u) => installed.find((g) => g.id === u.id)?.name ?? `Game ${u.id}`);
+  if (announce.length) {
     notify(
-      fresh.length === 1 ? `Update available for ${names[0]}` : `${fresh.length} game updates available`,
-      fresh.length === 1 ? updateText(fresh[0]) : names.join(", ")
+      announce.length === 1 ? `Update available for ${names[0]}` : `${announce.length} game updates available`,
+      announce.length === 1 ? updateText(announce[0]) : names.join(", ")
     );
   }
   try {
@@ -382,7 +389,8 @@ async function refreshUpdates() {
     if (view === "installed") renderInstalled();
     notifyNewUpdates(list);
     if (settings.auto_update) {
-      for (const u of list) {
+      // Imported games and unknown builds wait for the user.
+      for (const u of list.filter((x) => !needsConfirmation(x))) {
         const g = installed.find((x) => x.id === u.id);
         // Not while it's being played or otherwise busy; next check gets it.
         if (g && !busy.has(g.id)) await runUpdate(g, { auto: true });
@@ -393,6 +401,23 @@ async function refreshUpdates() {
   } finally {
     checkingUpdates = false;
   }
+}
+
+/** The installed build isn't known: "updating" checks every file. */
+function confirmRepair(game, u) {
+  return showModal(
+    `Repair ${game.name}?`,
+    [
+      el("p", { textContent: `galaxy-rs doesn't know which build of ${game.name} is installed (version ${u.current_version}, from an older GOG installer).` }),
+      el("p", {
+        textContent: `Repairing checks every file against GOG's current build (${u.new_version}) and downloads the ones that differ. That can be a large download.`,
+      }),
+    ],
+    [
+      { label: "Repair", value: true, primary: true },
+      { label: "Cancel", value: null },
+    ]
+  );
 }
 
 /** Before playing: update first (or ask), so you don't start an old version.
@@ -412,7 +437,10 @@ async function updateBeforePlay(game) {
     return true;
   }
   updates.set(game.id, u);
-  const auto = settings.auto_update;
+  // Not a real update (unknown build): offered as Repair on the Installed tab only.
+  if (u.unknown_build && !u.new_dlc.length) return true;
+  // Imported games wait for the user even with automatic updates.
+  const auto = settings.auto_update && !needsConfirmation(u);
   const go = await showModal(
     auto ? `Updating ${game.name}` : `Update ${game.name}?`,
     [el("p", { textContent: updateText(u) }), el("p", { className: "muted", textContent: auto ? "The update installs before the game starts." : "Updating first is recommended." })],
@@ -986,9 +1014,12 @@ function renderInstalled() {
       const extra = [];
       const onlyDlc = upd && upd.current_version === upd.new_version;
       if (upd) {
-        const label = downloading ? "Updating…" : onlyDlc ? "Install DLC" : "Update";
+        const label = downloading ? "Updating…" : upd.unknown_build ? "Repair" : onlyDlc ? "Install DLC" : "Update";
         const b = el("button", { className: "btn", textContent: label, disabled: isBusy || downloading || !userId });
-        b.addEventListener("click", () => runUpdate(g));
+        b.addEventListener("click", async () => {
+          if (upd.unknown_build && !(await confirmRepair(g, upd))) return;
+          runUpdate(g);
+        });
         extra.push(b);
       }
       const manage = el("button", { className: "btn ghost", textContent: "Manage…", disabled: isBusy });

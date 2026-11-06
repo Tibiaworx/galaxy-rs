@@ -213,6 +213,7 @@ pub async fn import(http: &reqwest::Client, game: &GalaxyGame) -> Result<Install
         installed_at: chrono::Utc::now(),
         dependencies: dependencies.clone(),
         dlc: Vec::new(),
+        imported: true,
     };
     tokio::fs::write(game.dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
 

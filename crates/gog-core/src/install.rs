@@ -95,6 +95,10 @@ pub struct InstallRecord {
     /// DLC product ids installed.
     #[serde(default)]
     pub dlc: Vec<u64>,
+    /// Taken over from another client (Windows Galaxy) and not updated by
+    /// galaxy-rs yet: its updates wait for the user instead of running by themselves.
+    #[serde(default)]
+    pub imported: bool,
 }
 
 #[derive(Deserialize)]
@@ -645,6 +649,7 @@ async fn install_into(
         installed_at: Utc::now(),
         dependencies: Some(plan.dependencies.clone()),
         dlc: installed_dlc,
+        imported: false,
     };
     let dir = dir.to_path_buf();
     tokio::fs::write(dir.join(MARKER), serde_json::to_vec_pretty(&record)?).await?;
@@ -808,6 +813,13 @@ pub struct UpdateInfo {
     pub new_version: String,
     /// Owned DLC that isn't installed yet (names); installed by updating.
     pub new_dlc: Vec<String>,
+    /// Imported from another client and not updated by galaxy-rs yet: only
+    /// update when the user says so.
+    pub imported: bool,
+    /// The installed build isn't known (old-style installer): "updating"
+    /// checks every file against the newest build, like a repair, and may
+    /// download a lot. Only when the user says so.
+    pub unknown_build: bool,
 }
 
 /// DLC product ids installed in a folder: from galaxy-rs's record, plus any
@@ -832,7 +844,8 @@ pub async fn check_update(http: &reqwest::Client, game: &InstalledGame, owned: &
         return Ok(None);
     };
     let latest = newest(builds(http, game.id).await?, game.id)?;
-    let new_build = latest.build_id != record.build_id;
+    let unknown_build = record.build_id.is_empty();
+    let new_build = unknown_build || latest.build_id != record.build_id;
     let new_version = latest.version_name.clone();
     let have = installed_dlc(&game.path, game.id, &record);
     let new_dlc: Vec<String> = if owned.is_empty() {
@@ -851,6 +864,8 @@ pub async fn check_update(http: &reqwest::Client, game: &InstalledGame, owned: &
         current_version: record.version,
         new_version,
         new_dlc,
+        imported: record.imported,
+        unknown_build,
     }))
 }
 
@@ -1040,6 +1055,7 @@ mod tests {
             installed_at: Utc::now(),
             dependencies: None,
             dlc: vec![3],
+            imported: false,
         };
         let found = installed_dlc(&dir, 1, &record);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1050,7 +1066,7 @@ mod tests {
     fn reads_records_from_older_versions() {
         let old = r#"{"product_id":1,"build_id":"b","version":"v","language":"en-US","installed_at":"2026-10-30T00:00:00Z"}"#;
         let r: InstallRecord = serde_json::from_str(old).unwrap();
-        assert!(r.dependencies.is_none() && r.dlc.is_empty());
+        assert!(r.dependencies.is_none() && r.dlc.is_empty() && !r.imported);
     }
 
     #[test]

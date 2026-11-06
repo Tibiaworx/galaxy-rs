@@ -203,6 +203,12 @@ Importing a game:
   files (runtimes Galaxy installed are recorded, so they aren't installed again);
 - never deletes that shared prefix when the game is uninstalled.
 
+Imported games aren't updated automatically until you've updated them once yourself
+(**Update** on the Installed tab); after that they follow the update setting like any other
+game. Games installed by older GOG installers record no build id: they show *Version
+unknown → Repair*, which checks every file against GOG's current build and downloads the
+ones that differ (it asks first, and never runs by itself).
+
 Don't keep using the Windows client for imported games: both would update the same files.
 
 ### Steam / Steam Deck

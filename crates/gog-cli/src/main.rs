@@ -217,7 +217,14 @@ async fn main() -> Result<()> {
             for g in installed::installed_games().await? {
                 if let Some(u) = gog_core::install::check_update(&http, &g, &owned).await? {
                     let dlc = if u.new_dlc.is_empty() { String::new() } else { format!("  + DLC: {}", u.new_dlc.join(", ")) };
-                    println!("{:>12}  {}  {} -> {}{dlc}", g.id, g.name, u.current_version, u.new_version);
+                    let note = if u.unknown_build {
+                        "  (installed build unknown: updating repairs against the newest build)"
+                    } else if u.imported {
+                        "  (imported: not updated automatically)"
+                    } else {
+                        ""
+                    };
+                    println!("{:>12}  {}  {} -> {}{dlc}{note}", g.id, g.name, u.current_version, u.new_version);
                     any = true;
                 }
             }
