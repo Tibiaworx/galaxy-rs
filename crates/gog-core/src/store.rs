@@ -63,6 +63,9 @@ pub struct Settings {
     /// Desktop notifications about game updates (default on).
     #[serde(default)]
     pub notifications: Option<bool>,
+    /// Other game locations besides `install_root` (SD cards, other drives).
+    #[serde(default)]
+    pub libraries: Vec<PathBuf>,
 }
 
 pub async fn load_settings() -> Result<Settings> {
@@ -79,6 +82,15 @@ pub async fn load_runner_settings() -> Result<Option<crate::proton::RunnerSettin
 
 pub async fn save_runner_settings(settings: &crate::proton::RunnerSettings) -> Result<()> {
     write_json(&config_dir()?.join("runners.json"), settings).await
+}
+
+/// Game folders seen, with their id and name (see `libraries::missing_games`).
+pub async fn load_known_games() -> Result<Option<std::collections::BTreeMap<PathBuf, crate::libraries::KnownGame>>> {
+    read_json(&config_dir()?.join("known-games.json")).await
+}
+
+pub async fn save_known_games(known: &std::collections::BTreeMap<PathBuf, crate::libraries::KnownGame>) -> Result<()> {
+    write_json(&config_dir()?.join("known-games.json"), known).await
 }
 
 /// GOG product id -> umu database id (None: not in the database).

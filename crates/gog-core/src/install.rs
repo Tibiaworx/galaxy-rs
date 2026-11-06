@@ -933,7 +933,7 @@ pub async fn uninstall(game: &InstalledGame, delete_prefix: bool) -> Result<()> 
         return Err(Error::NotManaged(game.name.clone()));
     }
     tokio::fs::remove_dir_all(&game.path).await?;
-    installed::remove_manual_install(&game.path).await?;
+    crate::libraries::forget(&game.path).await?;
     if delete_prefix {
         let prefix = crate::proton::compat_data_dir(game.id)?;
         match tokio::fs::remove_dir_all(&prefix).await {
@@ -963,16 +963,12 @@ pub fn dir_size(dir: &Path) -> u64 {
 
 /// Where new games go: the saved choice, else `~/Games/GOG`.
 pub async fn install_root() -> Result<PathBuf> {
-    if let Some(root) = store::load_settings().await?.install_root {
-        return Ok(root);
-    }
-    Ok(dirs::home_dir().ok_or(Error::MissingFolder("home"))?.join("Games").join("GOG"))
+    crate::libraries::default_library().await
 }
 
+/// Make `root` the default location (adding it if it's new).
 pub async fn set_install_root(root: PathBuf) -> Result<()> {
-    let mut settings = store::load_settings().await?;
-    settings.install_root = Some(root);
-    store::save_settings(&settings).await
+    crate::libraries::add_library(&root, true).await
 }
 
 #[cfg(test)]

@@ -88,6 +88,11 @@ enum Command {
     SteamRemove { id: u64 },
     /// Show or set the folder new games are installed into.
     InstallDir { dir: Option<PathBuf> },
+    /// List game locations (folders games go in, e.g. on an SD card), or change them.
+    Locations {
+        #[command(subcommand)]
+        action: Option<LocationAction>,
+    },
     /// List installed games.
     Installed,
     /// Register a folder containing a GOG game (one with a goggame-*.info file).
@@ -150,6 +155,23 @@ enum StoreSort {
     Bestselling,
     New,
     Discounted,
+}
+
+#[derive(Subcommand)]
+enum LocationAction {
+    /// Add a location (created if needed).
+    Add {
+        path: PathBuf,
+        /// Also make it the default for new installs.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Stop using a location (its games stay on disk).
+    Remove { path: PathBuf },
+    /// Make a location the default for new installs.
+    Default { path: PathBuf },
+    /// List SD cards and drives that could hold games.
+    Drives,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -261,8 +283,16 @@ async fn main() -> Result<()> {
                 let cloud = if g.client_id.is_some() { "" } else { " (no client id)" };
                 println!("{:>12}  {}  [{}]{}", g.id, g.name, g.path.display(), cloud);
             }
+            let missing = gog_core::libraries::missing_games().await?;
+            if !missing.is_empty() {
+                println!("\nNot connected (SD card or drive removed?):");
+                for m in missing {
+                    println!("{:>12}  {}  [{}]", m.id, m.name, m.path.display());
+                }
+            }
             Ok(())
         }
+        Command::Locations { action } => locations(action).await,
         Command::AddInstall { dir } => {
             let dir = dir.canonicalize().with_context(|| format!("{} not found", dir.display()))?;
             match installed::add_manual_install(&dir).await? {
@@ -314,9 +344,13 @@ async fn session() -> Result<Session> {
 }
 
 async fn installed_game(id: u64) -> Result<InstalledGame> {
-    Ok(installed::find_installed(id)
-        .await?
-        .ok_or(gog_core::Error::NotInstalled(id))?)
+    if let Some(game) = installed::find_installed(id).await? {
+        return Ok(game);
+    }
+    if let Some(m) = gog_core::libraries::missing_games().await?.into_iter().find(|m| m.id == id) {
+        return Err(gog_core::Error::NotConnected(m.name, m.path).into());
+    }
+    Err(gog_core::Error::NotInstalled(id).into())
 }
 
 async fn login(code: Option<String>) -> Result<()> {
@@ -363,6 +397,35 @@ async fn library(json: bool, sort: LibrarySort) -> Result<()> {
         println!("{:>12}  {}  {}", g.id, os, g.title);
     }
     println!("\n{} games", games.len());
+    Ok(())
+}
+
+async fn locations(action: Option<LocationAction>) -> Result<()> {
+    use gog_core::libraries;
+    match action {
+        Some(LocationAction::Add { path, default }) => libraries::add_library(&path, default).await?,
+        Some(LocationAction::Remove { path }) => libraries::remove_library(&path).await?,
+        Some(LocationAction::Default { path }) => libraries::set_default_library(&path).await?,
+        Some(LocationAction::Drives) => {
+            let drives = libraries::drives();
+            if drives.is_empty() {
+                println!("No SD cards or external drives are mounted.");
+            }
+            for d in drives {
+                let free = d.free.map(gib).unwrap_or_else(|| "?".into());
+                println!("  {:<10} {}  ({free} free)  -> add with: galaxy-rs locations add {:?}", d.label, d.mount.display(), d.suggested);
+            }
+            return Ok(());
+        }
+        None => {}
+    }
+    for l in libraries::libraries().await? {
+        let free = l.free.map(gib).unwrap_or_else(|| "?".into());
+        let state = if !l.available { "  NOT CONNECTED" } else { "" };
+        let default = if l.default { "*" } else { " " };
+        println!("{default} {}  [{}, {free} free]{state}", l.path.display(), l.label);
+    }
+    println!("(* = default for new installs)");
     Ok(())
 }
 

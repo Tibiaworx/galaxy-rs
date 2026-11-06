@@ -9,6 +9,7 @@ pub mod content;
 pub mod error;
 pub mod install;
 pub mod installed;
+pub mod libraries;
 pub mod launch;
 pub mod library;
 pub mod proton;

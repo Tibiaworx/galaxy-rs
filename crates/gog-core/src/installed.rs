@@ -31,6 +31,8 @@ pub struct InstalledGame {
 pub enum InstallSource {
     Registry,
     Manual,
+    /// Found in one of the game locations.
+    Library,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,7 +156,22 @@ pub async fn installed_games() -> Result<Vec<InstalledGame>> {
             add(g);
         }
     }
+    // Games in any location, e.g. already on an SD card.
+    for lib in crate::libraries::libraries().await?.into_iter().filter(|l| l.available) {
+        for dir in crate::libraries::scan(&lib.path) {
+            if let Some(g) = read_install(&dir, InstallSource::Library) {
+                add(g);
+            }
+        }
+    }
     games.sort_by_key(|g| g.name.to_lowercase());
+    // Remember names, to list games whose card or drive is later missing.
+    let seen: Vec<(PathBuf, u64, String)> = games
+        .iter()
+        .filter(|g| g.source != InstallSource::Registry)
+        .map(|g| (g.path.clone(), g.id, g.name.clone()))
+        .collect();
+    let _ = crate::libraries::remember(&seen).await;
     Ok(games)
 }
 

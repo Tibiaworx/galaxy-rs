@@ -25,6 +25,7 @@ equally well on **Linux** and Windows.
 | Automatic game updates (or ask first), update before play, notifications | ✅ Working |
 | Add games to Steam (Steam Deck), syncing GOG cloud saves around play | ✅ Working |
 | Choose install language; install owned DLC, incl. DLC bought later | ✅ Working |
+| Several game locations (SD card, other drives); games found in each, missing ones listed | ✅ Working |
 | Redistributables (VC++, PhysX, OpenAL, …) installed into prefixes on first launch | ✅ Working |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
@@ -39,6 +40,7 @@ galaxy-rs/
 │   │   ├── library.rs Owned games (embed.gog.com, paginated)
 │   │   ├── catalog.rs Store catalog + product pages (catalog.gog.com, api.gog.com)
 │   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
+│   │   ├── libraries.rs  Game locations (SD cards, drives), scanning, missing games
 │   │   ├── content.rs Build manifests → each game's own client id/secret
 │   │   ├── install.rs Download + install games from v2 depots
 │   │   ├── proton.rs  Finds Proton, per-game runner and prefix
@@ -123,8 +125,7 @@ Installs use GOG's content system, like Galaxy:
    renamed when complete, so a cancelled or failed install **resumes** where it stopped.
    Running the install again also repairs it: files under 1 MiB are re-checked by MD5,
    larger ones by size.
-4. Games go into `~/Games/GOG/<game>` by default (**Change folder…** in the install dialog,
-   or `galaxy-rs install-dir PATH`). A `.galaxy-rs-install.json` file marks the folder as
+4. Games go into `~/Games/GOG/<game>` by default, or any other **game location** (see below). A `.galaxy-rs-install.json` file marks the folder as
    installed by galaxy-rs. Only such folders can be **uninstalled** (deleted) from the app.
    Uninstalling also removes the game's Steam shortcut, launch script and artwork (offering
    to restart Steam if it's running), and can delete its Proton prefix (local saves,
@@ -154,6 +155,18 @@ interrupted update already wrote them), and files the new build dropped are dele
 paths from the old manifest are ever deleted, so saves or mods in the folder are safe.
 `galaxy-rs verify ID` checks every file against the build, and `galaxy-rs install ID
 --build VERSION` installs an older build.
+
+**Game locations (SD cards, other drives).** Like Steam's library folders, galaxy-rs can
+keep games in several folders; **Settings → Game locations** lists them with their free
+space. SD cards and USB/external drives that are mounted (`/run/media/…`, `/media/…`) are
+offered with one click (`<drive>/Games/GOG`), or add any folder. One location is the
+default; the install dialog lets you pick another. Every location is scanned for GOG games
+(any folder with a `goggame-*.info`), so games already on a card show up, even ones
+installed on another device. If a card or drive is removed, its games stay listed under
+**Not connected** (and on their covers) instead of disappearing, and come back when it's
+inserted; starting one from Steam says to insert the card. Proton prefixes, and so local
+saves and settings, stay on internal storage. CLI: `galaxy-rs locations [add PATH
+[--default] | remove PATH | default PATH | drives]`, `install ID --dir PATH`.
 
 **Language.** The install dialog lists the languages the game comes in (English is picked
 by default) and re-plans the download when you change it (`galaxy-rs install ID --lang
@@ -247,7 +260,8 @@ galaxy-rs library --json   # same, as JSON
 galaxy-rs library --sort purchased|released|rating|title
 galaxy-rs install ID       # download + install (--dir ROOT, --lang de-DE, --dry-run); Ctrl-C, re-run to resume
 galaxy-rs uninstall ID     # delete a game galaxy-rs installed + its Steam shortcut (--delete-prefix)
-galaxy-rs install-dir [DIR]            # show / set where games are installed
+galaxy-rs install-dir [DIR]            # show / set the default game location
+galaxy-rs locations        # game locations (add PATH [--default] | remove PATH | default PATH | drives)
 galaxy-rs updates          # installed games with a newer build
 galaxy-rs update ID        # update (downloads only what changed; Ctrl-C, re-run to resume)
 galaxy-rs verify ID        # check a galaxy-rs install's files

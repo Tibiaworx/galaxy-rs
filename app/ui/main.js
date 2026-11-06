@@ -15,6 +15,8 @@ let runners = null;
 /** Installs started this session, by id: { name, image, state, progress, error }.
  *  state: "running" | "done" | "failed" | "cancelled". */
 const installs = new Map();
+/** Games whose SD card or drive isn't connected: { id, name, path }. */
+let missing = [];
 /** Available updates by game id: { current_version, new_version, new_dlc }. */
 const updates = new Map();
 /** From app_settings: { auto_update, notifications }. */
@@ -163,9 +165,11 @@ async function startInstall(id, name, image) {
   if (installs.get(id)?.state === "running") return switchView("downloads");
   let info;
   let language = null;
+  let root = null;
   const fetchInfo = async () => {
-    info = await invoke("install_info", { id, language });
+    info = await invoke("install_info", { id, language, root });
     language = info.plan.language;
+    root = info.root;
   };
   setStatus("Preparing install…");
   try {
@@ -199,10 +203,23 @@ async function startInstall(id, name, image) {
     if (info.plan.dlc.length) {
       body.push(el("p", { textContent: `Includes your DLC: ${info.plan.dlc.map(([, n]) => n).join(", ")}` }));
     }
-    body.push(
-      el("p", { textContent: `Download ${gib(info.plan.download_size)}, ${gib(info.plan.disk_size)} on disk.` }),
-      el("p", {}, "Install to ", el("code", { textContent: info.target }))
-    );
+    body.push(el("p", { textContent: `Download ${gib(info.plan.download_size)}, ${gib(info.plan.disk_size)} on disk.` }));
+    let pickedRoot = null;
+    const usable = info.locations.filter((l) => l.available);
+    if (usable.length > 1) {
+      const where = el(
+        "select",
+        { className: "select", title: "Location" },
+        ...usable.map((l) => el("option", { value: l.path, textContent: `${l.path} (${locationLabel(l)})` }))
+      );
+      where.value = info.root;
+      where.addEventListener("change", () => {
+        pickedRoot = where.value;
+        document.querySelector("#modal-buttons button")?.click();
+      });
+      body.push(el("p", { className: "field" }, el("span", { textContent: "Install to" }), where));
+    }
+    body.push(el("p", { className: "muted" }, "Folder: ", el("code", { textContent: info.target })));
     if (info.free != null) {
       body.push(el("p", { className: low ? "error-text" : "muted", textContent: `${gib(info.free)} free${low ? " — not enough space" : ""}` }));
     }
@@ -211,9 +228,19 @@ async function startInstall(id, name, image) {
     }
     const choice = await showModal(`Install ${info.plan.name}`, body, [
       { label: "Install", value: "install", primary: true },
-      { label: "Change folder…", value: "folder" },
+      { label: "Add location…", value: "folder" },
       { label: "Cancel", value: null },
     ]);
+    if (pickedRoot) {
+      // The location select closed the dialog; show it again for that location.
+      root = pickedRoot;
+      try {
+        await fetchInfo();
+      } catch (e) {
+        setStatus(`Couldn't use that location: ${e}`, true);
+      }
+      continue;
+    }
     if (picked) {
       // The language select closed the dialog to re-plan; show it again.
       language = picked;
@@ -226,23 +253,27 @@ async function startInstall(id, name, image) {
     }
     if (choice === "folder") {
       try {
-        const root = await invoke("choose_install_root");
-        if (root) await fetchInfo();
+        const dir = await invoke("pick_location");
+        if (dir) {
+          await invoke("add_location", { path: dir, makeDefault: false });
+          root = dir;
+          await fetchInfo();
+        }
       } catch (e) {
-        setStatus(`Couldn't change the install folder: ${e}`, true);
+        setStatus(`Couldn't add that location: ${e}`, true);
       }
       continue;
     }
-    if (choice === "install") runInstall(id, info.plan.name, image, language);
+    if (choice === "install") runInstall(id, info.plan.name, image, language, root);
     return;
   }
 }
 
-async function runInstall(id, name, image, language = null) {
-  installs.set(id, { name, image, state: "running", progress: null, error: null, language });
+async function runInstall(id, name, image, language = null, root = null) {
+  installs.set(id, { name, image, state: "running", progress: null, error: null, language, root });
   updateInstallViews(id);
   try {
-    const game = await invoke("install_game", { id, language });
+    const game = await invoke("install_game", { id, language, root });
     installs.set(id, { ...installs.get(id), state: "done" });
     installed = await invoke("installed_games");
     setStatus(`${game.name} is installed.`);
@@ -407,11 +438,72 @@ async function updateBeforePlay(game) {
   return Boolean(anyway);
 }
 
+function locationLabel(l) {
+  const free = l.free != null ? `${gib(l.free)} free` : "";
+  return [l.label, free].filter(Boolean).join(", ");
+}
+
+/** The "Game locations" list in Settings: change default, remove, add folders or drives. */
+function locationsEditor() {
+  const box = el("div", { className: "locations" });
+  const act = async (fn) => {
+    try {
+      await fn();
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+    await draw();
+  };
+  const draw = async () => {
+    let locs = [];
+    let drives = [];
+    try {
+      [locs, drives] = await Promise.all([invoke("game_locations"), invoke("drives")]);
+    } catch {
+      // Keep what's shown.
+    }
+    const rows = locs.map((l) => {
+      const buttons = [];
+      if (l.default) buttons.push(el("span", { className: "tag", textContent: "Default" }));
+      else {
+        const def = el("button", { className: "btn ghost small", textContent: "Make default", disabled: !l.available });
+        def.addEventListener("click", () => act(() => invoke("set_default_location", { path: l.path })));
+        const rm = el("button", { className: "btn ghost small", textContent: "Remove", title: "Stop using this location. Its games stay on disk." });
+        rm.addEventListener("click", () => act(() => invoke("remove_location", { path: l.path })));
+        buttons.push(def, rm);
+      }
+      return el(
+        "div",
+        { className: `location ${l.available ? "" : "off"}` },
+        el("div", { className: "where" }, el("code", { textContent: l.path }), el("small", { className: "muted", textContent: l.available ? locationLabel(l) : "Not connected" })),
+        el("div", { className: "loc-actions" }, ...buttons)
+      );
+    });
+    const add = el("button", { className: "btn ghost small", textContent: "Add folder…" });
+    add.addEventListener("click", () =>
+      act(async () => {
+        const dir = await invoke("pick_location");
+        if (dir) await invoke("add_location", { path: dir, makeDefault: false });
+      })
+    );
+    // SD cards and drives that don't have a location yet.
+    const offers = drives
+      .filter((d) => !locs.some((l) => l.path.startsWith(d.mount)))
+      .map((d) => {
+        const b = el("button", { className: "btn small", textContent: `Use ${d.label}${d.free != null ? ` (${gib(d.free)} free)` : ""}` });
+        b.title = `Install games in ${d.suggested}`;
+        b.addEventListener("click", () => act(() => invoke("add_location", { path: d.suggested, makeDefault: false })));
+        return b;
+      });
+    box.replaceChildren(...rows, el("div", { className: "loc-add" }, ...offers, add));
+  };
+  draw();
+  return box;
+}
+
 async function openSettings() {
-  let root = "";
   try {
     settings = await invoke("app_settings");
-    root = (await invoke("get_install_root")) ?? "";
   } catch {
     // Show what we have.
   }
@@ -423,28 +515,22 @@ async function openSettings() {
   );
   mode.value = settings.auto_update ? "auto" : "ask";
   const [notifyRow, notifyBox] = checkbox("Desktop notifications for game updates", settings.notifications);
-  const folder = el("code", { textContent: root });
-  const change = el("button", { className: "btn ghost", textContent: "Change…" });
-  change.addEventListener("click", async () => {
-    try {
-      const dir = await invoke("choose_install_root");
-      if (dir) folder.textContent = dir;
-    } catch (e) {
-      setStatus(`Couldn't change the install folder: ${e}`, true);
-    }
-  });
   const ok = await showModal(
     "Settings",
     [
       el("p", { className: "field" }, el("span", { textContent: "Game updates" }), mode),
       notifyRow,
-      el("p", { className: "field" }, el("span", { textContent: "Install games in" }), folder, change),
+      el("h3", { className: "modal-section", textContent: "Game locations" }),
+      el("p", { className: "muted", textContent: "Folders games are installed in, e.g. on an SD card. Games in any of them show up in Installed." }),
+      locationsEditor(),
     ],
     [
       { label: "Save", value: true, primary: true },
       { label: "Cancel", value: null },
     ]
   );
+  // Location changes apply right away; reflect them.
+  if (view === "installed") loadInstalled();
   if (!ok) return;
   settings = { auto_update: mode.value === "auto", notifications: notifyBox.checked };
   try {
@@ -525,7 +611,7 @@ function renderDownloads() {
         retry.addEventListener("click", () => {
           const g = installed.find((x) => x.id === id);
           if (job.kind === "update" && g) runUpdate(g);
-          else runInstall(id, job.name, job.image, job.language ?? null);
+          else runInstall(id, job.name, job.image, job.language ?? null, job.root ?? null);
         });
         actions.append(retry);
       }
@@ -706,6 +792,7 @@ function badgeText(id) {
   if (job?.state === "running") return job.progress?.total ? `${pct(job.progress)}%` : "Starting…";
   if (updates.has(id)) return "Update";
   if (isInstalled(id)) return "Installed";
+  if (missing.some((m) => m.id === id)) return "Not connected";
   return "";
 }
 
@@ -749,7 +836,11 @@ async function loadLibrary() {
   if (!userId) return;
   setStatus("Loading library…");
   try {
-    [games, installed] = await Promise.all([invoke("library"), invoke("installed_games").catch(() => installed)]);
+    [games, installed, missing] = await Promise.all([
+      invoke("library"),
+      invoke("installed_games").catch(() => installed),
+      invoke("missing_games").catch(() => missing),
+    ]);
     setStatus(games.length ? "" : "Your library is empty.");
   } catch (e) {
     setStatus(`Couldn't load library: ${e}`, true);
@@ -869,8 +960,36 @@ function renderInstalled() {
     })
   );
 
-  if (!installed.length) setStatus("No installed games found. Use “Add game folder” to add one.");
-  else if (!shown.length) setStatus("No games match your search.");
+  if (missing.length) {
+    $("installed").append(
+      el("h3", { className: "list-section", textContent: "Not connected (SD card or drive removed?)" }),
+      ...missing.map((m) => {
+        const thumb = el("div", { className: "thumb" });
+        const img = coverFor(m.id);
+        if (img) thumb.style.backgroundImage = `url("${img}")`;
+        const forget = el("button", { className: "btn ghost", textContent: "Forget", title: "Stop listing it. Nothing is deleted." });
+        forget.addEventListener("click", async () => {
+          await invoke("forget_game", { path: m.path }).catch((e) => setStatus(String(e), true));
+          loadInstalled();
+        });
+        return el(
+          "div",
+          { className: "row off" },
+          thumb,
+          el(
+            "div",
+            { className: "info" },
+            el("div", { className: "name", textContent: m.name }),
+            el("div", { className: "path", textContent: m.path }),
+            el("div", { className: "sync", textContent: "Insert the SD card (or connect the drive) to play it." })
+          ),
+          el("div", { className: "actions" }, forget)
+        );
+      })
+    );
+  }
+  if (!installed.length && !missing.length) setStatus("No installed games found. Use “Add game folder” to add one.");
+  else if (!shown.length && q) setStatus("No games match your search.");
   else setStatus(userId ? "" : "Log in to sync saves and play.");
 }
 
@@ -881,7 +1000,11 @@ function setGameStatus(id, text, cls = "", extra = {}) {
 
 async function loadInstalled() {
   try {
-    [installed, runners] = await Promise.all([invoke("installed_games"), invoke("runner_options")]);
+    [installed, runners, missing] = await Promise.all([
+      invoke("installed_games"),
+      invoke("runner_options"),
+      invoke("missing_games").catch(() => []),
+    ]);
   } catch (e) {
     setStatus(`Couldn't list installed games: ${e}`, true);
     return;
@@ -1472,7 +1595,10 @@ async function playMode(id) {
   const game = installed.find((g) => g.id === id);
   show(game);
   if (!game) {
-    status.textContent = `Game ${id} isn't installed any more. Add it to Steam again from galaxy-rs.`;
+    const gone = await invoke("missing_games").then((l) => l.find((m) => m.id === id)).catch(() => null);
+    status.textContent = gone
+      ? `${gone.name} is on an SD card or drive that isn't connected. Insert it, then start the game again.`
+      : `Game ${id} isn't installed any more. Add it to Steam again from galaxy-rs.`;
     buttons.replaceChildren(quitButton());
     return;
   }

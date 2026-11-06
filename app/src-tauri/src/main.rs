@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use gog_core::catalog::{self, CatalogPage, CatalogQuery, ProductDetails, Region};
 use gog_core::install::{self, InstallPlan, Progress, TokenSource};
+use gog_core::libraries;
 use gog_core::proton::{self, Runner, RunnerSettings};
 use gog_core::saves::{self, PathContext, Resolution, SyncOptions, SyncReport};
 use gog_core::{auth, installed, store, AuthClient, Game, InstalledGame, Session};
@@ -120,9 +121,12 @@ struct InstallInfo {
     plan: InstallPlan,
     /// Folder the game will be installed into.
     target: PathBuf,
+    /// The location it goes in.
     root: PathBuf,
-    /// Free space in the install root, if known.
+    /// Free space there, if known.
     free: Option<u64>,
+    /// Every location, to choose from.
+    locations: Vec<libraries::Library>,
 }
 
 async fn plan_install(id: u64, language: Option<String>, state: &AppState) -> CmdResult<InstallPlan> {
@@ -134,41 +138,79 @@ async fn plan_install(id: u64, language: Option<String>, state: &AppState) -> Cm
 /// What installing a game would download, and where to. `language` defaults
 /// to English (or the game's first language).
 #[tauri::command]
-async fn install_info(id: u64, language: Option<String>, state: State<'_, AppState>) -> CmdResult<InstallInfo> {
+async fn install_info(
+    id: u64,
+    language: Option<String>,
+    root: Option<PathBuf>,
+    state: State<'_, AppState>,
+) -> CmdResult<InstallInfo> {
     let plan = plan_install(id, language, &state).await?;
-    let root = install::install_root().await.map_err(err)?;
-    Ok(InstallInfo { target: install::install_dir(&plan, &root), free: free_space(&root), root, plan })
+    let root = match root {
+        Some(r) => r,
+        None => install::install_root().await.map_err(err)?,
+    };
+    Ok(InstallInfo {
+        target: install::install_dir(&plan, &root),
+        free: libraries::free_space(&root),
+        locations: libraries::libraries().await.map_err(err)?,
+        root,
+        plan,
+    })
 }
 
-/// Free bytes on the disk holding `dir` (or its nearest existing parent).
-fn free_space(dir: &std::path::Path) -> Option<u64> {
-    let existing = dir.ancestors().find(|d| d.exists())?;
-    let out = std::process::Command::new("df").args(["-B1", "--output=avail"]).arg(existing).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
-}
-
-/// Where new games are installed.
+/// All game locations (default first).
 #[tauri::command]
-async fn get_install_root() -> CmdResult<PathBuf> {
-    install::install_root().await.map_err(err)
+async fn game_locations() -> CmdResult<Vec<libraries::Library>> {
+    libraries::libraries().await.map_err(err)
 }
 
-/// Let the user pick where new games are installed.
+/// Mounted SD cards and drives that could hold games.
 #[tauri::command]
-async fn choose_install_root(app: AppHandle) -> CmdResult<Option<PathBuf>> {
+fn drives() -> Vec<libraries::Drive> {
+    libraries::drives()
+}
+
+/// Let the user pick a folder for a new game location.
+#[tauri::command]
+async fn pick_location(app: AppHandle) -> CmdResult<Option<PathBuf>> {
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Choose where to install games")
+        .set_title("Choose a folder for games")
         .pick_folder(move |path| {
             let _ = tx.send(path);
         });
-    let Some(path) = rx.await.map_err(err)? else {
-        return Ok(None);
-    };
-    let dir = path.into_path().map_err(err)?;
-    install::set_install_root(dir.clone()).await.map_err(err)?;
-    Ok(Some(dir))
+    match rx.await.map_err(err)? {
+        Some(path) => Ok(Some(path.into_path().map_err(err)?)),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn add_location(path: PathBuf, make_default: bool) -> CmdResult<()> {
+    libraries::add_library(&path, make_default).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_location(path: PathBuf) -> CmdResult<()> {
+    libraries::remove_library(&path).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_default_location(path: PathBuf) -> CmdResult<()> {
+    libraries::set_default_library(&path).await.map_err(err)
+}
+
+/// Known games whose card or drive isn't connected.
+#[tauri::command]
+async fn missing_games() -> CmdResult<Vec<libraries::MissingGame>> {
+    libraries::missing_games().await.map_err(err)
+}
+
+/// Stop listing a missing game.
+#[tauri::command]
+async fn forget_game(path: PathBuf) -> CmdResult<()> {
+    libraries::forget(&path).await.map_err(err)
 }
 
 #[derive(Clone, Serialize)]
@@ -184,6 +226,7 @@ struct InstallEvent {
 async fn install_game(
     id: u64,
     language: Option<String>,
+    root: Option<PathBuf>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CmdResult<InstalledGame> {
@@ -197,7 +240,10 @@ async fn install_game(
     }
     let result = async {
         let plan = plan_install(id, language, &state).await?;
-        let root = install::install_root().await.map_err(err)?;
+        let root = match root {
+            Some(r) => r,
+            None => install::install_root().await.map_err(err)?,
+        };
         let token = token_source(&app);
         let emitter = app.clone();
         let progress = move |progress: Progress| {
@@ -486,10 +532,14 @@ async fn add_install(app: AppHandle) -> CmdResult<Option<InstalledGame>> {
 }
 
 async fn find_game(id: u64) -> CmdResult<InstalledGame> {
-    installed::find_installed(id)
-        .await
-        .map_err(err)?
-        .ok_or_else(|| format!("game {id} is not installed"))
+    if let Some(game) = installed::find_installed(id).await.map_err(err)? {
+        return Ok(game);
+    }
+    // Installed on a card or drive that's been removed?
+    if let Some(m) = libraries::missing_games().await.unwrap_or_default().into_iter().find(|m| m.id == id) {
+        return Err(gog_core::Error::NotConnected(m.name, m.path).to_string());
+    }
+    Err(format!("game {id} is not installed"))
 }
 
 /// Save folders depend on which prefix the game runs in.
@@ -679,8 +729,14 @@ fn main() {
             play_game,
             runner_options,
             install_info,
-            choose_install_root,
-            get_install_root,
+            game_locations,
+            drives,
+            pick_location,
+            add_location,
+            remove_location,
+            set_default_location,
+            missing_games,
+            forget_game,
             install_game,
             cancel_install,
             uninstall_game,

@@ -50,6 +50,12 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("that's the default location for new games; make another one the default first")]
+    DefaultLibrary,
+
+    #[error("{0} is on a drive that isn't connected ({1}). Insert the SD card or connect the drive, then try again.")]
+    NotConnected(String, std::path::PathBuf),
+
     #[error("Steam is running. Close Steam completely (Steam menu > Exit), then try again.")]
     SteamRunning,
 
