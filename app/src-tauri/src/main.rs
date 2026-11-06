@@ -721,6 +721,50 @@ fn open_external(url: String, app: AppHandle) -> CmdResult<()> {
     app.opener().open_url(parsed.as_str(), None::<&str>).map_err(err)
 }
 
+/// Read controllers (e.g. a Steam Deck's, through Steam Input in Game Mode)
+/// and send presses to the UI as `gamepad` events ("up", "down", "left",
+/// "right", "a", "b"), which it uses to move between and press buttons.
+fn spawn_gamepad_reader(app: AppHandle) {
+    std::thread::spawn(move || {
+        use gilrs::{Axis, Button, EventType};
+        let Ok(mut gilrs) = gilrs::Gilrs::new() else { return };
+        // The stick sends one press per push, like the D-pad.
+        let (mut x_held, mut y_held) = (false, false);
+        loop {
+            let Some(event) = gilrs.next_event_blocking(Some(std::time::Duration::from_millis(500))) else {
+                continue;
+            };
+            let press = match event.event {
+                EventType::ButtonPressed(button, _) => match button {
+                    Button::DPadUp => Some("up"),
+                    Button::DPadDown => Some("down"),
+                    Button::DPadLeft => Some("left"),
+                    Button::DPadRight => Some("right"),
+                    Button::South => Some("a"),
+                    Button::East => Some("b"),
+                    _ => None,
+                },
+                EventType::AxisChanged(Axis::LeftStickX, v, _) => {
+                    let pushed = v.abs() > 0.6;
+                    let fire = pushed && !x_held;
+                    x_held = pushed || (x_held && v.abs() > 0.3);
+                    fire.then_some(if v > 0.0 { "right" } else { "left" })
+                }
+                EventType::AxisChanged(Axis::LeftStickY, v, _) => {
+                    let pushed = v.abs() > 0.6;
+                    let fire = pushed && !y_held;
+                    y_held = pushed || (y_held && v.abs() > 0.3);
+                    fire.then_some(if v > 0.0 { "up" } else { "down" })
+                }
+                _ => None,
+            };
+            if let Some(p) = press {
+                let _ = app.emit("gamepad", p);
+            }
+        }
+    });
+}
+
 /// `--play <id>` from the command line (how Steam shortcuts start games).
 fn play_arg() -> Option<u64> {
     let args: Vec<String> = std::env::args().collect();
@@ -736,6 +780,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(AppState { play_request, ..Default::default() })
         .setup(move |app| {
+            spawn_gamepad_reader(app.handle().clone());
             if play_request.is_some() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.set_size(tauri::LogicalSize::new(720.0, 420.0));

@@ -228,6 +228,9 @@ puts it in Game Mode like any other game.
   shortcuts are left as they are. Adding the same game again updates its shortcut.
 - In Game Mode, gamescope finds the game's window by the `SteamGameId` Steam sets, so
   galaxy-rs passes it through unchanged and gives Proton the game's id in `SteamAppId`.
+- **Controller.** The play-mode window (and the app) can be driven with a controller: D-pad
+  or left stick move a highlight between buttons, **A** presses, **B** cancels. Presses are
+  ignored while a game is running.
 - **Offline** (no network on the go), play mode doesn't wait for a tap: if the save sync
   fails it starts the game anyway after 10 seconds, and if the sync after playing fails it
   closes after 8 seconds. Saves sync the next time you play online. A save *conflict*
@@ -333,6 +336,9 @@ npm run build                     # release installers in target/release/bundle/
 ```
 
 ### Release AppImage
+
+Programs galaxy-rs starts (Proton, Wine, Steam, games) get the system's environment, not the
+AppImage's (which points at its bundled libraries and Python and would break Proton).
 
 An AppImage only runs where glibc is at least as new as the one it was built with, so
 `npm run build` on a recent distro makes an AppImage that won't start on older systems

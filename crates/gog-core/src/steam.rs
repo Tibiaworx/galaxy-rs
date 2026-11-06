@@ -223,12 +223,10 @@ pub async fn shutdown_steam(timeout: std::time::Duration) -> Result<bool> {
     if !steam_running() {
         return Ok(true);
     }
-    let _ = std::process::Command::new("steam")
-        .arg("-shutdown")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?
-        .wait();
+    let mut cmd = std::process::Command::new("steam");
+    cmd.arg("-shutdown").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    crate::host_env::apply(&mut cmd);
+    let _ = cmd.spawn()?.wait();
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -244,6 +242,7 @@ pub async fn shutdown_steam(timeout: std::time::Duration) -> Result<bool> {
 /// Start Steam again, detached from us.
 pub fn start_steam() -> Result<()> {
     let mut cmd = std::process::Command::new("steam");
+    crate::host_env::apply(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

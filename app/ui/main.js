@@ -105,6 +105,87 @@ function showModal(title, body, buttons, { countdown } = {}) {
 
 const inPlayMode = () => document.body.classList.contains("play-mode");
 
+// ---------- Controller navigation (Steam Deck) ----------
+
+/** Games running right now: the controller belongs to them, not to us. */
+let gameRunning = 0;
+
+/** What the controller can move between: the open dialog, else the play
+ *  screen, else the whole window. */
+function padTargets() {
+  const root = !$("modal").hidden ? $("modal") : inPlayMode() ? $("play") : document.body;
+  return [...root.querySelectorAll("button, select, input, .card, .store-card")].filter(
+    (e) => !e.disabled && e.offsetParent !== null && !e.closest("[hidden]")
+  );
+}
+
+/** The nearest target in a direction from the focused one. */
+function padMove(items, cur, dir) {
+  const r = cur.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  const horizontal = dir === "left" || dir === "right";
+  let best = null;
+  let bestScore = Infinity;
+  for (const e of items) {
+    if (e === cur) continue;
+    const q = e.getBoundingClientRect();
+    const dx = q.left + q.width / 2 - cx;
+    const dy = q.top + q.height / 2 - cy;
+    const ahead = { right: dx > 4, left: dx < -4, down: dy > 4, up: dy < -4 }[dir];
+    if (!ahead) continue;
+    // Prefer straight ahead over diagonal.
+    const score = horizontal ? Math.abs(dx) + 2 * Math.abs(dy) : Math.abs(dy) + 2 * Math.abs(dx);
+    if (score < bestScore) {
+      bestScore = score;
+      best = e;
+    }
+  }
+  return best;
+}
+
+function onPad(press) {
+  if (gameRunning) return;
+  // In the normal window, only while it's the active one.
+  if (!inPlayMode() && !document.hasFocus()) return;
+  document.body.classList.add("pad-nav");
+  const items = padTargets();
+  if (!items.length) return;
+  const cur = items.includes(document.activeElement) ? document.activeElement : null;
+  if (press === "b") {
+    if (!$("modal").hidden) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    else if (view === "product") goBack();
+    return;
+  }
+  if (!cur) {
+    // First press: highlight the main choice (dialogs focus their first button).
+    (items.find((e) => e.classList.contains("btn") && !e.classList.contains("ghost")) ?? items[0]).focus();
+    return;
+  }
+  if (press === "a") {
+    cur.click();
+    return;
+  }
+  // Left/right change a focused dropdown's value (its list can't be opened with a pad).
+  if (cur.tagName === "SELECT" && (press === "left" || press === "right")) {
+    const i = cur.selectedIndex + (press === "right" ? 1 : -1);
+    if (i >= 0 && i < cur.options.length) {
+      cur.selectedIndex = i;
+      cur.dispatchEvent(new Event("change"));
+    }
+    return;
+  }
+  const next = padMove(items, cur, press);
+  if (next) {
+    next.focus();
+    next.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+listen("gamepad", ({ payload }) => onPad(payload));
+// Back to mouse/touch: hide the controller highlight.
+document.addEventListener("mousedown", () => document.body.classList.remove("pad-nav"));
+
 function fmtTime(iso, exists) {
   if (!exists) return "deleted";
   if (!iso) return "unknown";
@@ -1208,7 +1289,12 @@ async function playGame(game) {
 
     setGameStatus(game.id, "Playing…", "ok");
     try {
-      await invoke("play_game", { id: game.id });
+      gameRunning += 1;
+      try {
+        await invoke("play_game", { id: game.id });
+      } finally {
+        gameRunning -= 1;
+      }
     } catch (e) {
       setGameStatus(game.id, `Couldn't start the game: ${e}`, "error");
       return "start-failed";
@@ -1743,7 +1829,12 @@ async function playMode(id) {
     await invoke("prepare_game", { id }).catch(() => null);
     setGameStatus(id, "Playing…", "ok");
     try {
-      await invoke("play_game", { id });
+      gameRunning += 1;
+      try {
+        await invoke("play_game", { id });
+      } finally {
+        gameRunning -= 1;
+      }
     } catch (e) {
       setGameStatus(id, `Couldn't start the game: ${e}`, "error");
     }

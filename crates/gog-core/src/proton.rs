@@ -146,6 +146,12 @@ impl Resolved {
     /// `winecfg`) with this runner. With Proton the command only returns once
     /// everything started in the prefix has exited.
     pub fn command(&self, exe: &Path, args: &[String], install_dir: &Path) -> Command {
+        let mut cmd = self.command_inner(exe, args, install_dir);
+        crate::host_env::apply(&mut cmd);
+        cmd
+    }
+
+    fn command_inner(&self, exe: &Path, args: &[String], install_dir: &Path) -> Command {
         match self {
             Resolved::Native => {
                 let mut c = Command::new(exe);

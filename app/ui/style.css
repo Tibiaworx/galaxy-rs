@@ -447,3 +447,9 @@ body.play-mode .sidebar { display: none; }
 .banner { display: flex; align-items: center; gap: 12px; justify-content: space-between; background: var(--panel-hover); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
 .import-list { max-height: 45vh; overflow-y: auto; margin-top: 8px; }
 .import-list .check { margin: 6px 0; }
+/* Controller navigation: a clear highlight on the focused control. */
+body.pad-nav :focus {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px rgba(155, 93, 229, .25);
+}

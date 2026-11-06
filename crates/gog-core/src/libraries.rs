@@ -146,7 +146,10 @@ pub async fn remove_library(path: &Path) -> Result<()> {
 /// Free bytes on the drive holding `dir` (or its nearest existing parent).
 pub fn free_space(dir: &Path) -> Option<u64> {
     let existing = dir.ancestors().find(|d| d.exists())?;
-    let out = std::process::Command::new("df").args(["-B1", "--output=avail"]).arg(existing).output().ok()?;
+    let mut cmd = std::process::Command::new("df");
+    cmd.args(["-B1", "--output=avail"]).arg(existing);
+    crate::host_env::apply(&mut cmd);
+    let out = cmd.output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
 }
 

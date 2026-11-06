@@ -14,5 +14,6 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
+gilrs = "0.11"
 url.workspace = true
 tokio = { workspace = true, features = ["sync"] }
