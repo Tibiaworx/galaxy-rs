@@ -444,3 +444,6 @@ body.play-mode .sidebar { display: none; }
 .tag { font-size: 11px; font-weight: 600; color: #7fc98f; text-transform: uppercase; letter-spacing: .04em; }
 .list-section { font-size: 13px; color: var(--muted); font-weight: 600; margin: 18px 0 2px; }
 .row.off { opacity: .55; }
+.banner { display: flex; align-items: center; gap: 12px; justify-content: space-between; background: var(--panel-hover); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+.import-list { max-height: 45vh; overflow-y: auto; margin-top: 8px; }
+.import-list .check { margin: 6px 0; }

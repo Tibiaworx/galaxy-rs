@@ -7,6 +7,7 @@ pub mod auth;
 pub mod catalog;
 pub mod content;
 pub mod error;
+pub mod import;
 pub mod install;
 pub mod installed;
 pub mod libraries;

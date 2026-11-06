@@ -26,6 +26,7 @@ equally well on **Linux** and Windows.
 | Add games to Steam (Steam Deck), syncing GOG cloud saves around play | ✅ Working |
 | Choose install language; install owned DLC, incl. DLC bought later | ✅ Working |
 | Several game locations (SD card, other drives); games found in each, missing ones listed | ✅ Working |
+| Import games installed by GOG Galaxy for Windows under Proton (in place, same prefix) | ✅ Working |
 | Redistributables (VC++, PhysX, OpenAL, …) installed into prefixes on first launch | ✅ Working |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
@@ -41,6 +42,7 @@ galaxy-rs/
 │   │   ├── catalog.rs Store catalog + product pages (catalog.gog.com, api.gog.com)
 │   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
 │   │   ├── libraries.rs  Game locations (SD cards, drives), scanning, missing games
+│   │   ├── import.rs  Take over games from GOG Galaxy for Windows in Proton prefixes
 │   │   ├── content.rs Build manifests → each game's own client id/secret
 │   │   ├── install.rs Download + install games from v2 depots
 │   │   ├── proton.rs  Finds Proton, per-game runner and prefix
@@ -184,6 +186,25 @@ installed (`galaxy-rs-redist.json`), so this happens once per prefix. Skipped: D
 (Proton ships those DLLs), the .NET Framework (wine-mono stands in for it), and Galaxy's own
 internal tools. `galaxy-rs redist ID [--force]` runs this on demand.
 
+### Importing from GOG Galaxy for Windows (under Proton)
+
+If the Windows GOG Galaxy client has been running under Proton (for example on a Steam Deck
+set up with NonSteamLaunchers), its games can be taken over where they are. galaxy-rs finds
+them in every Steam Proton prefix (`steamapps/compatdata/*`) from the entries Galaxy writes in
+the prefix's registry (`GOG.com\Games\<id>`: path, build id, version, language; older
+installers' upper-case variants too), and offers them in a banner on the **Installed** tab
+(CLI: `galaxy-rs import [ID… | --all]`).
+
+Importing a game:
+- leaves it where it is (no download), and writes galaxy-rs's install record into its folder,
+  so it can be updated, verified, uninstalled and added to Steam like any galaxy-rs install;
+- keeps running it **in Galaxy's prefix**, with the Proton build that made the prefix, so its
+  local saves, settings and installed runtimes carry over and cloud saves sync from the same
+  files (runtimes Galaxy installed are recorded, so they aren't installed again);
+- never deletes that shared prefix when the game is uninstalled.
+
+Don't keep using the Windows client for imported games: both would update the same files.
+
 ### Steam / Steam Deck
 
 **Manage… → Add to Steam** (or `galaxy-rs steam-add ID`) adds an installed game to Steam
@@ -261,6 +282,7 @@ galaxy-rs library --sort purchased|released|rating|title
 galaxy-rs install ID       # download + install (--dir ROOT, --lang de-DE, --dry-run); Ctrl-C, re-run to resume
 galaxy-rs uninstall ID     # delete a game galaxy-rs installed + its Steam shortcut (--delete-prefix)
 galaxy-rs install-dir [DIR]            # show / set the default game location
+galaxy-rs import [ID…|--all]           # list / take over games from GOG Galaxy for Windows (Proton)
 galaxy-rs locations        # game locations (add PATH [--default] | remove PATH | default PATH | drives)
 galaxy-rs updates          # installed games with a newer build
 galaxy-rs update ID        # update (downloads only what changed; Ctrl-C, re-run to resume)

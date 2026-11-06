@@ -86,6 +86,15 @@ enum Command {
     },
     /// Remove a game's Steam shortcut (Steam must be closed).
     SteamRemove { id: u64 },
+    /// Take over games installed by the Windows GOG Galaxy client under Proton
+    /// (they stay where they are and keep their prefix). Lists them without arguments.
+    Import {
+        /// Product ids to import.
+        ids: Vec<u64>,
+        /// Import all of them.
+        #[arg(long)]
+        all: bool,
+    },
     /// Show or set the folder new games are installed into.
     InstallDir { dir: Option<PathBuf> },
     /// List game locations (folders games go in, e.g. on an SD card), or change them.
@@ -265,6 +274,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Import { ids, all } => import_galaxy(ids, all).await,
         Command::SteamRemove { id } => {
             let n = gog_core::steam::remove_shortcut(id)?;
             println!("Removed {n} shortcut(s).");
@@ -397,6 +407,35 @@ async fn library(json: bool, sort: LibrarySort) -> Result<()> {
         println!("{:>12}  {}  {}", g.id, os, g.title);
     }
     println!("\n{} games", games.len());
+    Ok(())
+}
+
+async fn import_galaxy(ids: Vec<u64>, all: bool) -> Result<()> {
+    let games = gog_core::import::find_galaxy_games().await?;
+    if ids.is_empty() && !all {
+        if games.is_empty() {
+            println!("No games from the Windows GOG Galaxy client found in Proton prefixes.");
+        }
+        for g in &games {
+            let state = match (g.imported, g.available) {
+                (true, _) => "imported",
+                (false, false) => "not connected",
+                (false, true) => "",
+            };
+            println!("{:>12}  {:<40} {:<14} {state}", g.id, g.name, g.version);
+        }
+        if games.iter().any(|g| !g.imported && g.available) {
+            println!("\nImport with `galaxy-rs import ID...` or `galaxy-rs import --all`.");
+        }
+        return Ok(());
+    }
+    let http = gog_core::http_client();
+    for g in games.iter().filter(|g| !g.imported && g.available && (all || ids.contains(&g.id))) {
+        match gog_core::import::import(&http, g).await {
+            Ok(_) => println!("Imported {} ({}).", g.name, g.dir.display()),
+            Err(e) => println!("Couldn't import {}: {e}", g.name),
+        }
+    }
     Ok(())
 }
 

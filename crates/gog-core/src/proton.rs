@@ -78,6 +78,10 @@ pub struct RunnerSettings {
     pub default: Runner,
     #[serde(default)]
     pub games: HashMap<u64, Runner>,
+    /// Games that run in an existing prefix (`compatdata/<appid>`) instead of
+    /// their own, e.g. ones taken over from Windows Galaxy, which share its prefix.
+    #[serde(default)]
+    pub prefixes: HashMap<u64, PathBuf>,
 }
 
 impl RunnerSettings {
@@ -251,9 +255,20 @@ pub async fn umu_id(product_id: u64) -> Option<String> {
     found
 }
 
-/// Folder holding a game's Proton prefix.
+/// Folder holding a game's Proton prefix: its own, or the shared one it was
+/// imported with.
 pub fn compat_data_dir(product_id: u64) -> Result<PathBuf> {
+    if let Some(shared) = shared_prefix(product_id) {
+        return Ok(shared);
+    }
     Ok(store::data_dir()?.join("prefixes").join(product_id.to_string()))
+}
+
+/// The existing prefix a game runs in, if it doesn't have its own.
+/// (Read synchronously: the settings file is tiny.)
+pub fn shared_prefix(product_id: u64) -> Option<PathBuf> {
+    let data = std::fs::read(store::config_dir().ok()?.join("runners.json")).ok()?;
+    serde_json::from_slice::<RunnerSettings>(&data).ok()?.prefixes.get(&product_id).cloned()
 }
 
 /// Work out how a game will be run, from its saved setting.

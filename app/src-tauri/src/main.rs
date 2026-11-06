@@ -201,6 +201,32 @@ async fn set_default_location(path: PathBuf) -> CmdResult<()> {
     libraries::set_default_library(&path).await.map_err(err)
 }
 
+/// Games installed by the Windows GOG Galaxy client in Proton prefixes.
+#[tauri::command]
+async fn galaxy_imports() -> CmdResult<Vec<gog_core::import::GalaxyGame>> {
+    gog_core::import::find_galaxy_games().await.map_err(err)
+}
+
+#[derive(Serialize)]
+struct ImportResult {
+    id: u64,
+    name: String,
+    error: Option<String>,
+}
+
+/// Take over the given Windows Galaxy games (see `gog_core::import`).
+#[tauri::command]
+async fn import_galaxy_games(ids: Vec<u64>) -> CmdResult<Vec<ImportResult>> {
+    let http = gog_core::http_client();
+    let games = gog_core::import::find_galaxy_games().await.map_err(err)?;
+    let mut results = Vec::new();
+    for g in games.iter().filter(|g| ids.contains(&g.id) && !g.imported) {
+        let error = gog_core::import::import(&http, g).await.err().map(|e| e.to_string());
+        results.push(ImportResult { id: g.id, name: g.name.clone(), error });
+    }
+    Ok(results)
+}
+
 /// Known games whose card or drive isn't connected.
 #[tauri::command]
 async fn missing_games() -> CmdResult<Vec<libraries::MissingGame>> {
@@ -458,7 +484,8 @@ struct UninstallInfo {
 #[tauri::command]
 async fn uninstall_info(id: u64) -> CmdResult<UninstallInfo> {
     let prefix = proton::compat_data_dir(id).map_err(err)?;
-    let (prefix, prefix_size) = if prefix.is_dir() {
+    // A shared prefix (e.g. Windows Galaxy's) isn't offered for deletion.
+    let (prefix, prefix_size) = if prefix.is_dir() && proton::shared_prefix(id).is_none() {
         let p = prefix.clone();
         let size = tokio::task::spawn_blocking(move || install::dir_size(&p)).await.map_err(err)?;
         (Some(prefix), size)
@@ -736,6 +763,8 @@ fn main() {
             remove_location,
             set_default_location,
             missing_games,
+            galaxy_imports,
+            import_galaxy_games,
             forget_game,
             install_game,
             cancel_install,

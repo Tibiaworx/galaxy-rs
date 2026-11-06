@@ -100,6 +100,16 @@ fn read_done(record: &Path) -> BTreeSet<String> {
     std::fs::read(record).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
 }
 
+/// Record redistributables as already installed in a Proton prefix (e.g.
+/// installed there by Windows Galaxy), so they aren't run again.
+pub async fn mark_installed(compat_data: &Path, ids: &[String]) -> Result<()> {
+    let record = compat_data.join("galaxy-rs-redist.json");
+    let mut done = read_done(&record);
+    done.extend(ids.iter().cloned());
+    tokio::fs::write(&record, serde_json::to_vec_pretty(&done)?).await?;
+    Ok(())
+}
+
 /// Split a Windows-style argument string on spaces outside double quotes.
 fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();

@@ -15,6 +15,8 @@ let runners = null;
 /** Installs started this session, by id: { name, image, state, progress, error }.
  *  state: "running" | "done" | "failed" | "cancelled". */
 const installs = new Map();
+/** Games installed by GOG Galaxy for Windows in Proton prefixes (see galaxy_imports). */
+let galaxyImports = [];
 /** Games whose SD card or drive isn't connected: { id, name, path }. */
 let missing = [];
 /** Available updates by game id: { current_version, new_version, new_dlc }. */
@@ -699,6 +701,55 @@ async function confirmUninstall(g) {
   setStatus(`${g.name} was uninstalled.`);
 }
 
+/** Take over games installed by GOG Galaxy for Windows, where they are. */
+async function importGalaxyGames() {
+  const choices = galaxyImports.filter((g) => !g.imported);
+  const boxes = new Map();
+  const list = el(
+    "div",
+    { className: "import-list" },
+    ...choices.map((g) => {
+      const [row, box] = checkbox(g.name, g.available, g.available ? `Version ${g.version}` : "Not connected (SD card removed?)");
+      box.disabled = !g.available;
+      boxes.set(g.id, box);
+      return row;
+    })
+  );
+  const ok = await showModal(
+    "Import from GOG Galaxy for Windows",
+    [
+      el("p", {
+        textContent:
+          "The games stay where they are and keep running in Galaxy's Proton prefix, so their local saves and settings carry over. " +
+          "galaxy-rs then plays, updates and syncs them, and can add them to Steam.",
+      }),
+      el("p", { className: "muted", textContent: "Don't use GOG Galaxy for Windows for these games afterwards: both would update the same files." }),
+      list,
+    ],
+    [
+      { label: "Import", value: true, primary: true },
+      { label: "Cancel", value: null },
+    ]
+  );
+  if (!ok) return;
+  const ids = choices.filter((g) => boxes.get(g.id)?.checked).map((g) => g.id);
+  if (!ids.length) return;
+  setStatus(`Importing ${ids.length} game${ids.length === 1 ? "" : "s"}…`);
+  try {
+    const results = await invoke("import_galaxy_games", { ids });
+    const failed = results.filter((r) => r.error);
+    await loadInstalled();
+    setStatus(
+      failed.length
+        ? `Imported ${results.length - failed.length}; couldn't import ${failed.map((r) => `${r.name} (${r.error})`).join(", ")}`
+        : `Imported ${results.length} game${results.length === 1 ? "" : "s"} from GOG Galaxy.`,
+      failed.length > 0
+    );
+  } catch (e) {
+    setStatus(`Import failed: ${e}`, true);
+  }
+}
+
 /** Less common actions for an installed game. */
 async function manageGame(g) {
   const linux = runners?.linux;
@@ -960,6 +1011,21 @@ function renderInstalled() {
     })
   );
 
+  const importable = galaxyImports.filter((g) => !g.imported && g.available);
+  if (importable.length) {
+    const btn = el("button", { className: "btn", textContent: "Import…" });
+    btn.addEventListener("click", importGalaxyGames);
+    $("installed").prepend(
+      el(
+        "div",
+        { className: "banner" },
+        el("span", {
+          textContent: `Found ${importable.length} game${importable.length === 1 ? "" : "s"} installed by GOG Galaxy for Windows (under Proton).`,
+        }),
+        btn
+      )
+    );
+  }
   if (missing.length) {
     $("installed").append(
       el("h3", { className: "list-section", textContent: "Not connected (SD card or drive removed?)" }),
@@ -1000,10 +1066,11 @@ function setGameStatus(id, text, cls = "", extra = {}) {
 
 async function loadInstalled() {
   try {
-    [installed, runners, missing] = await Promise.all([
+    [installed, runners, missing, galaxyImports] = await Promise.all([
       invoke("installed_games"),
       invoke("runner_options"),
       invoke("missing_games").catch(() => []),
+      invoke("galaxy_imports").catch(() => []),
     ]);
   } catch (e) {
     setStatus(`Couldn't list installed games: ${e}`, true);
