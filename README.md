@@ -290,6 +290,20 @@ npm run build                     # release installers in target/release/bundle/
                                   # (Linux: .deb, .rpm and .AppImage)
 ```
 
+### Release AppImage
+
+An AppImage only runs where glibc is at least as new as the one it was built with, so
+`npm run build` on a recent distro makes an AppImage that won't start on older systems
+(or SteamOS). Release AppImages are built on Ubuntu 22.04 (glibc 2.35) in Docker:
+
+```sh
+scripts/build-appimage.sh         # sudo if you're not in the docker group
+# -> target/jammy/release/bundle/appimage/galaxy-rs_<version>_amd64.AppImage
+```
+
+The image is defined in `packaging/appimage/Dockerfile`; Cargo downloads are cached in the
+`galaxy-rs-cargo-registry` Docker volume.
+
 ## License
 
 GPL-3.0-or-later
