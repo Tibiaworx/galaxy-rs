@@ -20,7 +20,7 @@ const APPIMAGE_ONLY: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD", "APPIMAGE
 
 /// What to change in the inherited environment: `None` removes the variable.
 #[cfg(unix)]
-fn changes<'a>(vars: impl Iterator<Item = (OsString, OsString)>, appdir: &'a [u8]) -> Vec<(OsString, Option<OsString>)> {
+fn changes(vars: impl Iterator<Item = (OsString, OsString)>, appdir: &[u8]) -> Vec<(OsString, Option<OsString>)> {
     let mut out = Vec::new();
     for (key, value) in vars {
         if APPIMAGE_ONLY.iter().any(|k| key == OsStr::new(k)) {

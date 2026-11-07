@@ -170,6 +170,12 @@ inserted; starting one from Steam says to insert the card. Proton prefixes, and 
 saves and settings, stay on internal storage. CLI: `galaxy-rs locations [add PATH
 [--default] | remove PATH | default PATH | drives]`, `install ID --dir PATH`.
 
+**Install scripts.** Some games ship a `goggame-<id>.script` that Galaxy runs after installing,
+for example to set the registry key Fallout 3's launcher looks for. Before launch, galaxy-rs
+runs these with GOG's own script interpreter (the `ISI` dependency), once per build in each
+prefix. Games imported from Galaxy already had theirs run. `galaxy-rs redist ID --force` runs
+them again.
+
 **Language.** The install dialog lists the languages the game comes in (English is picked
 by default) and re-plans the download when you change it (`galaxy-rs install ID --lang
 de-DE`). Updates keep the language the game was installed in.
