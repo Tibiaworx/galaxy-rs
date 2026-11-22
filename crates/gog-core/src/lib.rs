@@ -6,7 +6,9 @@
 pub mod auth;
 pub mod catalog;
 pub mod content;
+pub mod desktop;
 pub mod error;
+pub mod ge_proton;
 pub mod host_env;
 pub mod import;
 pub mod install;

@@ -549,6 +549,145 @@ async function updateBeforePlay(game) {
   return Boolean(anyway);
 }
 
+// ---------- Proton downloads ----------
+
+/** The GE-Proton download in progress: { progress } or null. */
+let protonJob = null;
+/** Called on every progress event (Settings and play status register here). */
+const protonWatchers = new Set();
+
+listen("proton-progress", ({ payload }) => {
+  if (protonJob) protonJob.progress = payload;
+  for (const f of protonWatchers) f(payload);
+});
+
+/** Download the newest GE-Proton; `onProgress` gets progress events.
+ *  Resolves to the installed version, or throws. */
+async function downloadProton(onProgress) {
+  if (protonJob) throw "already downloading";
+  protonJob = { progress: null };
+  protonWatchers.add(onProgress);
+  try {
+    const version = await invoke("install_ge_proton");
+    runners = await invoke("runner_options").catch(() => runners);
+    return version;
+  } finally {
+    protonWatchers.delete(onProgress);
+    protonJob = null;
+  }
+}
+
+/** Nothing can run a Windows game: offer to download GE-Proton.
+ *  Resolves true once it's installed. */
+async function offerProton(game) {
+  let rel = null;
+  try {
+    rel = await invoke("ge_proton_latest");
+  } catch {
+    // Offline: say so below.
+  }
+  const ok = await showModal(
+    "Proton is needed",
+    [
+      el("p", { textContent: `${game.name} is a Windows game, and no Proton or Wine is installed to run it.` }),
+      rel
+        ? el("p", { textContent: `galaxy-rs can download ${rel.name} (${gib(rel.size)}), a Proton build made for games bought outside Steam. It's kept in galaxy-rs's own folder.` })
+        : el("p", { className: "error-text", textContent: "Couldn't reach GitHub to download GE-Proton. Check the connection, or install Wine or Steam with Proton." }),
+    ],
+    rel
+      ? [
+          { label: "Download GE-Proton", value: true, primary: true },
+          { label: "Cancel", value: null },
+        ]
+      : [{ label: "OK", value: null, primary: true }]
+  );
+  if (!ok) return false;
+  try {
+    await downloadProton((p) => setGameStatus(game.id, `Downloading ${rel.name}… ${pct(p)}% · ${gib(p.done)} of ${gib(p.total)}`));
+    setGameStatus(game.id, `${rel.name} is ready`, "ok");
+    return true;
+  } catch (e) {
+    setGameStatus(game.id, String(e) === "cancelled" ? "Download cancelled" : `Couldn't download GE-Proton: ${e}`, "error");
+    return false;
+  }
+}
+
+/** Before playing: make sure something can run the game. */
+async function ensureRunner(game) {
+  try {
+    await invoke("runner_ready", { id: game.id });
+    return true;
+  } catch (e) {
+    if (String(e) === "no-runner") return offerProton(game);
+    // Other problems (e.g. a chosen Proton was removed) show when starting.
+    return true;
+  }
+}
+
+/** The Proton list in Settings: download the newest GE-Proton, remove downloaded ones. */
+function protonEditor() {
+  const box = el("div", { className: "locations" });
+  const draw = async () => {
+    let versions = [];
+    try {
+      versions = await invoke("proton_versions");
+    } catch {
+      // Keep what's shown.
+    }
+    const rows = versions.map((v) => {
+      const actions = [];
+      if (v.managed) {
+        actions.push(el("span", { className: "tag", textContent: "Downloaded" }));
+        const rm = el("button", { className: "btn ghost small", textContent: "Remove" });
+        rm.addEventListener("click", async () => {
+          try {
+            await invoke("remove_proton", { name: v.name });
+            runners = await invoke("runner_options").catch(() => runners);
+          } catch (e) {
+            setStatus(String(e), true);
+          }
+          draw();
+        });
+        actions.push(rm);
+      }
+      return el(
+        "div",
+        { className: "location" },
+        el("div", { className: "where" }, el("code", { textContent: v.name }), el("small", { className: "muted", textContent: v.has_fixes ? "Includes game fixes (GE-Proton)" : "Valve Proton" })),
+        el("div", { className: "loc-actions" }, ...actions)
+      );
+    });
+    if (!versions.length) rows.push(el("p", { className: "muted", textContent: runners?.wine ? "No Proton found; Windows games use system Wine." : "No Proton or Wine found: Windows games can't run yet." }));
+    const status = el("small", { className: "muted" });
+    const get = el("button", { className: "btn small", textContent: "Download latest GE-Proton" });
+    const cancel = el("button", { className: "btn ghost small", textContent: "Cancel", hidden: true });
+    cancel.addEventListener("click", () => invoke("cancel_ge_proton"));
+    const show = (p) => {
+      status.textContent = `${pct(p)}% · ${gib(p.done)} of ${gib(p.total)}`;
+    };
+    get.addEventListener("click", async () => {
+      get.disabled = true;
+      cancel.hidden = false;
+      status.textContent = "Starting…";
+      try {
+        const v = await downloadProton(show);
+        status.textContent = `${v.name} installed`;
+      } catch (e) {
+        status.textContent = String(e) === "cancelled" ? "Cancelled" : `Failed: ${e}`;
+      }
+      draw();
+    });
+    if (protonJob) {
+      get.disabled = true;
+      cancel.hidden = false;
+      protonWatchers.add(show);
+    }
+    box.replaceChildren(...rows, el("div", { className: "loc-add" }, get, cancel, status));
+  };
+  draw();
+  return box;
+}
+
 function locationLabel(l) {
   const free = l.free != null ? `${gib(l.free)} free` : "";
   return [l.label, free].filter(Boolean).join(", ");
@@ -631,6 +770,13 @@ async function openSettings() {
     [
       el("p", { className: "field" }, el("span", { textContent: "Game updates" }), mode),
       notifyRow,
+      ...(runners?.linux || runners === null
+        ? [
+            el("h3", { className: "modal-section", textContent: "Proton" }),
+            el("p", { className: "muted", textContent: "Runs Windows games. Without Steam, download GE-Proton here." }),
+            protonEditor(),
+          ]
+        : []),
       el("h3", { className: "modal-section", textContent: "Game locations" }),
       el("p", { className: "muted", textContent: "Folders games are installed in, e.g. on an SD card. Games in any of them show up in Installed." }),
       locationsEditor(),
@@ -862,8 +1008,11 @@ async function importGalaxyGames() {
 /** Less common actions for an installed game. */
 async function manageGame(g) {
   const linux = runners?.linux;
+  const shortcuts = linux ? await invoke("game_shortcuts", { id: g.id }).catch(() => ({})) : {};
   const buttons = [];
   if (linux) buttons.push({ label: "Add to Steam", value: "steam", primary: true });
+  if (linux) buttons.push({ label: shortcuts.menu ? "Remove from app menu" : "Add to app menu", value: "menu" });
+  if (linux) buttons.push({ label: shortcuts.desktop ? "Remove from desktop" : "Add to desktop", value: "desktop" });
   if (linux) buttons.push({ label: "Wine settings", value: "winecfg" });
   if (g.managed) buttons.push({ label: "Uninstall", value: "uninstall" });
   buttons.push({ label: "Close", value: null });
@@ -873,13 +1022,23 @@ async function manageGame(g) {
       el("p", {
         className: "muted",
         textContent:
-          "Add to Steam puts the game in your Steam library (and on a Steam Deck, in Game Mode). " +
-          "Steam starts it through galaxy-rs, which syncs your GOG cloud saves before and after you play.",
+          "Add to Steam puts the game in your Steam library (and on a Steam Deck, in Game Mode); the app menu and desktop " +
+          "shortcuts start it the same way: through galaxy-rs, which syncs your GOG cloud saves before and after you play.",
       })
     );
   }
   const choice = await showModal(g.name, body, buttons);
   if (choice === "steam") addToSteam(g);
+  else if (choice === "menu" || choice === "desktop") {
+    const on = !shortcuts[choice];
+    try {
+      await invoke("set_shortcut", { id: g.id, place: choice, on });
+      const where = choice === "menu" ? "app menu" : "desktop";
+      setGameStatus(g.id, on ? `Added to the ${where}` : `Removed from the ${where}`, "ok");
+    } catch (e) {
+      setGameStatus(g.id, `Couldn't change the shortcut: ${e}`, "error");
+    }
+  }
   else if (choice === "winecfg") openWinecfg(g);
   else if (choice === "uninstall") confirmUninstall(g);
 }
@@ -1123,6 +1282,14 @@ function renderInstalled() {
     })
   );
 
+  const windowsGames = installed.some((g) => g.play_tasks.some((t) => /\.(exe|bat|lnk)$/i.test(t.path)));
+  if (runners?.linux && windowsGames && !runners.protons.length && !runners.wine) {
+    const btn = el("button", { className: "btn", textContent: "Settings…" });
+    btn.addEventListener("click", openSettings);
+    $("installed").prepend(
+      el("div", { className: "banner" }, el("span", { textContent: "No Proton or Wine is installed, so Windows games can't run. Download GE-Proton in Settings." }), btn)
+    );
+  }
   const importable = galaxyImports.filter((g) => !g.imported && g.available);
   if (importable.length) {
     const btn = el("button", { className: "btn", textContent: "Import…" });
@@ -1257,6 +1424,7 @@ async function syncGame(game) {
 async function playGame(game) {
   busy.add(game.id);
   try {
+    if (!(await ensureRunner(game))) return "cancelled";
     if (!(await updateBeforePlay(game))) {
       setGameStatus(game.id, "");
       return "cancelled";

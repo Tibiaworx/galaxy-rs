@@ -27,6 +27,8 @@ equally well on **Linux** and Windows.
 | Choose install language; install owned DLC, incl. DLC bought later | ✅ Working |
 | Several game locations (SD card, other drives); games found in each, missing ones listed | ✅ Working |
 | Import games installed by GOG Galaxy for Windows under Proton (in place, same prefix) | ✅ Working |
+| Works without Steam; downloads GE-Proton when no Proton or Wine is installed | ✅ Working |
+| App menu and desktop shortcuts for games | ✅ Working |
 | Redistributables (VC++, PhysX, OpenAL, …) installed into prefixes on first launch | ✅ Working |
 | Proton on Linux: per-game prefix and Proton version, Steam Linux Runtime | ✅ Working |
 | Galaxy SDK service (achievements, multiplayer) | 📋 Planned |
@@ -43,6 +45,8 @@ galaxy-rs/
 │   │   ├── installed.rs  Finds installed games (goggame-*.info, registry)
 │   │   ├── libraries.rs  Game locations (SD cards, drives), scanning, missing games
 │   │   ├── import.rs  Take over games from GOG Galaxy for Windows in Proton prefixes
+│   │   ├── ge_proton.rs  Download GE-Proton (no Steam / no Proton)
+│   │   ├── desktop.rs App menu and desktop shortcuts
 │   │   ├── content.rs Build manifests → each game's own client id/secret
 │   │   ├── install.rs Download + install games from v2 depots
 │   │   ├── proton.rs  Finds Proton, per-game runner and prefix
@@ -217,6 +221,29 @@ ones that differ (it asks first, and never runs by itself).
 
 Don't keep using the Windows client for imported games: both would update the same files.
 
+### Without Steam (or without any Proton or Wine)
+
+galaxy-rs doesn't need Steam. Without it, Proton runs directly on the system (no Steam Linux
+Runtime container); Proton's Steam-client path points at an empty stand-in folder.
+
+If neither Proton nor Wine is installed, **Play** says so and offers to download the newest
+**GE-Proton** (about 0.5 GB) from its GitHub releases; so does **Settings → Proton**, which also
+lists every Proton found and removes the ones galaxy-rs downloaded. Downloads:
+- pick the archive for this machine (releases also carry ARM builds),
+- are checked against the release's SHA-512 sum before unpacking,
+- are unpacked beside their final place and moved in, so nothing half-unpacked is left,
+- go to `~/.local/share/galaxy-rs/compatibilitytools.d`, linked into Steam's
+  `compatibilitytools.d` when Steam is installed so Steam can use them too.
+
+CLI: `galaxy-rs proton install`, `galaxy-rs proton remove NAME`.
+
+### App menu and desktop shortcuts
+
+**Manage… → Add to app menu / Add to desktop** (CLI: `galaxy-rs shortcut ID menu|desktop
+[--remove]`) creates a launcher (`galaxy-rs-<id>.desktop`) that starts the game like the Steam
+shortcut does: sync GOG cloud saves, play, sync again. It uses the game's own icon. Desktop
+launchers are marked trusted for GNOME. Uninstalling the game removes them.
+
 ### Steam / Steam Deck
 
 **Manage… → Add to Steam** (or `galaxy-rs steam-add ID`) adds an installed game to Steam
@@ -305,6 +332,7 @@ galaxy-rs verify ID        # check a galaxy-rs install's files
 galaxy-rs redist ID        # install the game's redistributables into its prefix now (--force: redo)
 galaxy-rs steam-add ID     # add to Steam as a non-Steam game (Steam must be closed)
 galaxy-rs steam-remove ID  # remove its Steam shortcut (Steam must be closed)
+galaxy-rs shortcut ID menu|desktop [--remove]   # app menu / desktop launcher
 galaxy-rs installed        # installed games
 galaxy-rs add-install DIR  # register a game folder (one containing goggame-*.info)
 galaxy-rs save-info ID     # save folders + files in the cloud
@@ -314,7 +342,7 @@ galaxy-rs sync ID --keep local|cloud   # resolve a conflict
 galaxy-rs play ID          # sync, play, sync (like Galaxy)
 galaxy-rs store [SEARCH]   # browse the store (--sort trending|bestselling|new|discounted, --page N, --json)
 galaxy-rs product ID       # a store product page (--json)
-galaxy-rs proton           # installed Proton versions + the default runner
+galaxy-rs proton           # installed Proton versions + the default runner (install | remove NAME)
 galaxy-rs runner ID [auto|proton|proton:NAME|wine|native|reset]   # show / set a game's runner
 galaxy-rs runner default [auto|proton|proton:NAME|wine|native]    # show / set the default
 galaxy-rs prefix-run ID winecfg        # run a program in the game's prefix
@@ -327,8 +355,8 @@ Requirements: Rust (stable), Node.js 18+, and the
 [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS.
 On Linux that means `webkit2gtk-4.1`, `libayatana-appindicator3` and `librsvg2`
 (Ubuntu/Debian: `sudo apt install libwebkit2gtk-4.1-dev build-essential libxdo-dev
-libssl-dev libayatana-appindicator3-dev librsvg2-dev`). To play Windows games you also
-need Steam with at least one Proton version installed (or Wine).
+libssl-dev libayatana-appindicator3-dev librsvg2-dev`). To play Windows games galaxy-rs
+uses Proton (from Steam, or GE-Proton it downloads itself) or Wine.
 
 ```sh
 cargo test --workspace            # unit tests

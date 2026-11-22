@@ -38,8 +38,11 @@ pub enum Error {
     #[error("could not find the {0} folder")]
     MissingFolder(&'static str),
 
-    #[error("no Steam install found (Proton needs one)")]
+    #[error("no Steam install found")]
     NoSteam,
+
+    #[error("No Proton or Wine is installed to run Windows games. Download GE-Proton in Settings, or install Wine.")]
+    NoRunner,
 
     #[error("Proton version \"{0}\" is not installed")]
     ProtonNotFound(String),

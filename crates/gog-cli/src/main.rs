@@ -120,8 +120,20 @@ enum Command {
     },
     /// Sync saves, play the game, then sync again (like Galaxy).
     Play { id: u64 },
-    /// List installed Proton versions.
-    Proton,
+    /// List installed Proton versions, or download/remove GE-Proton.
+    Proton {
+        #[command(subcommand)]
+        action: Option<ProtonAction>,
+    },
+    /// Add a game to the app menu or the desktop (sync saves, play, sync).
+    Shortcut {
+        id: u64,
+        #[arg(value_enum)]
+        place: ShortcutPlace,
+        /// Remove it instead.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Show or set how a game (or, with `default`, every game) is run on Linux.
     Runner {
         /// Product id, or `default`.
@@ -164,6 +176,20 @@ enum StoreSort {
     Bestselling,
     New,
     Discounted,
+}
+
+#[derive(Subcommand)]
+enum ProtonAction {
+    /// Download the latest GE-Proton into galaxy-rs's folder.
+    Install,
+    /// Remove a Proton build galaxy-rs downloaded.
+    Remove { name: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ShortcutPlace {
+    Menu,
+    Desktop,
 }
 
 #[derive(Subcommand)]
@@ -331,7 +357,54 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Play { id } => play(id).await,
-        Command::Proton => list_protons().await,
+        Command::Proton { action: None } => list_protons().await,
+        Command::Proton { action: Some(ProtonAction::Install) } => {
+            let http = gog_core::http_client();
+            let rel = gog_core::ge_proton::latest(&http).await?;
+            println!("Downloading {} ({})...", rel.name, gib(rel.size));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let p = gog_core::ge_proton::install(
+                &http,
+                &rel,
+                |p| {
+                    print!("\r  {} / {}   ", gib(p.done), gib(p.total));
+                    let _ = io::stdout().flush();
+                },
+                cancel,
+            )
+            .await;
+            println!();
+            let p = p?;
+            println!("Installed {} in {}.", p.name, p.path.display());
+            Ok(())
+        }
+        Command::Proton { action: Some(ProtonAction::Remove { name }) } => {
+            gog_core::ge_proton::remove(&name).await?;
+            println!("Removed {name}.");
+            Ok(())
+        }
+        Command::Shortcut { id, place, remove } => {
+            use gog_core::desktop::{self, Place};
+            let place = match place {
+                ShortcutPlace::Menu => Place::Menu,
+                ShortcutPlace::Desktop => Place::Desktop,
+            };
+            if remove {
+                desktop::remove(id, place)?;
+                println!("Removed.");
+            } else {
+                let game = installed_game(id).await?;
+                let path = desktop::add(&game, &default_launcher()?, place)?;
+                println!("Added {} ({}).", game.name, path.display());
+            }
+            Ok(())
+        }
         Command::Runner { target, runner } => set_runner(&target, runner.as_deref()).await,
         Command::PrefixRun { id, program, args } => {
             let game = installed_game(id).await?;
@@ -715,14 +788,18 @@ async fn play(id: u64) -> Result<()> {
 async fn list_protons() -> Result<()> {
     let protons = proton::find_protons();
     if protons.is_empty() {
-        println!("No Proton found. Install one through Steam, or put GE-Proton in ~/.steam/root/compatibilitytools.d.");
+        println!("No Proton found. Download GE-Proton with `galaxy-rs proton install`, or install it through Steam.");
     }
     for p in &protons {
         let rt = match &p.runtime {
             Some(rt) => format!(" (in {})", rt.file_name().unwrap_or_default().to_string_lossy()),
             None => String::new(),
         };
-        println!("  {:<28} {}{rt}\n  {:<28} {}", p.name, p.version, "", p.path.display());
+        let managed = if p.managed { " [downloaded by galaxy-rs]" } else { "" };
+        println!("  {:<28} {}{rt}{managed}\n  {:<28} {}", p.name, p.version, "", p.path.display());
+    }
+    if !proton::wine_installed() {
+        println!("\nSystem Wine: not installed");
     }
     let settings = RunnerSettings::load().await?;
     println!("\nDefault runner: {}", runner_text(&settings.default));

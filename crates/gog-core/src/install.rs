@@ -949,6 +949,7 @@ pub async fn uninstall(game: &InstalledGame, delete_prefix: bool) -> Result<()> 
     }
     tokio::fs::remove_dir_all(&game.path).await?;
     crate::libraries::forget(&game.path).await?;
+    crate::desktop::remove_all(game.id);
     // A prefix shared with other games (e.g. Windows Galaxy's) is never deleted.
     let shared = crate::proton::shared_prefix(game.id).is_some();
     let mut runners = crate::proton::RunnerSettings::load().await?;

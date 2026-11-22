@@ -49,6 +49,9 @@ pub struct ProtonVersion {
     pub runtime: Option<PathBuf>,
     /// Ships protonfixes (GE-Proton), which fix many non-Steam games on launch.
     pub has_fixes: bool,
+    /// Downloaded by galaxy-rs (so it can also remove it).
+    #[serde(default)]
+    pub managed: bool,
 }
 
 impl ProtonVersion {
@@ -292,7 +295,16 @@ pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
         return Ok(Resolved::Native);
     }
     let proton = |p: ProtonVersion| -> Result<Resolved> {
-        let steam_root = steam_roots().into_iter().next().ok_or(Error::NoSteam)?;
+        // Without Steam, Proton still wants a Steam client folder; an empty
+        // one does (games then just can't talk to a Steam client, as with GOG).
+        let steam_root = match steam_roots().into_iter().next() {
+            Some(root) => root,
+            None => {
+                let stand_in = store::data_dir()?.join("steam-client");
+                std::fs::create_dir_all(&stand_in)?;
+                stand_in
+            }
+        };
         Ok(Resolved::Proton {
             proton: p,
             compat_data: compat_data_dir(game.id)?,
@@ -303,7 +315,8 @@ pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
     };
     match runner {
         Runner::Native => Ok(Resolved::Native),
-        Runner::Wine => Ok(Resolved::Wine),
+        Runner::Wine if wine_installed() => Ok(Resolved::Wine),
+        Runner::Wine => Err(Error::NoRunner),
         Runner::Proton { name } => {
             let p = find_protons().into_iter().find(|p| &p.name == name);
             proton(p.ok_or_else(|| Error::ProtonNotFound(name.clone()))?)
@@ -314,10 +327,23 @@ pub fn resolve(runner: &Runner, game: &InstalledGame) -> Result<Resolved> {
             }
             match auto_proton() {
                 Some(p) => proton(p),
-                None => Ok(Resolved::Wine),
+                None if wine_installed() => Ok(Resolved::Wine),
+                None => Err(Error::NoRunner),
             }
         }
     }
+}
+
+/// Whether system Wine is installed (`wine` on `PATH`).
+pub fn wine_installed() -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("wine").is_file()))
+        .unwrap_or(false)
+}
+
+/// Where galaxy-rs keeps the Proton builds it downloads.
+pub fn managed_dir() -> Result<PathBuf> {
+    Ok(store::data_dir()?.join("compatibilitytools.d"))
 }
 
 /// What Auto uses: the newest GE-Proton (or other build with protonfixes),
@@ -382,7 +408,10 @@ pub fn find_protons() -> Vec<ProtonVersion> {
     let roots = steam_roots();
     let common = steam_common_dirs(&roots);
 
-    let mut search: Vec<PathBuf> = common.clone();
+    // galaxy-rs's own downloads first (they're marked as managed).
+    let managed = managed_dir().ok();
+    let mut search: Vec<PathBuf> = managed.iter().cloned().collect();
+    search.extend(common.iter().cloned());
     for root in &roots {
         search.push(root.join("compatibilitytools.d"));
     }
@@ -407,7 +436,8 @@ pub fn find_protons() -> Vec<ProtonVersion> {
             let version = std::fs::read_to_string(path.join("version")).unwrap_or_default().trim().to_owned();
             let runtime = required_runtime(&path, &common);
             let has_fixes = path.join("protonfixes").is_dir();
-            found.push(ProtonVersion { name, path, version, runtime, has_fixes });
+            let is_managed = managed.as_ref().is_some_and(|m| Some(m.as_path()) == entry.path().parent());
+            found.push(ProtonVersion { name, path, version, runtime, has_fixes, managed: is_managed });
         }
     }
     found.sort_by(|a, b| b.build_time().cmp(&a.build_time()).then_with(|| a.name.cmp(&b.name)));
@@ -472,7 +502,14 @@ mod tests {
     #[test]
     fn proton_prefix_uses_steamuser() {
         let r = Resolved::Proton {
-            proton: ProtonVersion { name: "P".into(), path: "/p".into(), version: String::new(), runtime: None, has_fixes: false },
+            proton: ProtonVersion {
+                name: "P".into(),
+                path: "/p".into(),
+                version: String::new(),
+                runtime: None,
+                has_fixes: false,
+                managed: false,
+            },
             compat_data: "/data/1".into(),
             steam_root: "/steam".into(),
             umu_id: None,

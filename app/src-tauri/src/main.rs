@@ -30,6 +30,8 @@ struct AppState {
     owned: StdMutex<HashSet<u64>>,
     /// Running installs and updates, with the flag that cancels each one.
     installs: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// A GE-Proton download in progress, with the flag that cancels it.
+    proton_download: StdMutex<Option<Arc<AtomicBool>>>,
     /// `--play <id>`: the app was started (e.g. by a Steam shortcut) just to
     /// sync, play and sync one game, then quit.
     play_request: Option<u64>,
@@ -580,6 +582,8 @@ struct RunnerOptions {
     linux: bool,
     /// Installed Proton versions, newest first.
     protons: Vec<String>,
+    /// System Wine is installed.
+    wine: bool,
     settings: RunnerSettings,
 }
 
@@ -588,6 +592,7 @@ async fn runner_options() -> CmdResult<RunnerOptions> {
     Ok(RunnerOptions {
         linux: cfg!(target_os = "linux"),
         protons: proton::find_protons().into_iter().map(|p| p.name).collect(),
+        wine: proton::wine_installed(),
         settings: RunnerSettings::load().await.map_err(err)?,
     })
 }
@@ -601,6 +606,83 @@ async fn set_runner(id: u64, runner: Option<Runner>, state: State<'_, AppState>)
     let mut settings = RunnerSettings::load().await.map_err(err)?;
     settings.set_game(id, runner);
     settings.save().await.map_err(err)
+}
+
+/// Every Proton build found (downloaded ones are `managed`).
+#[tauri::command]
+fn proton_versions() -> Vec<proton::ProtonVersion> {
+    proton::find_protons()
+}
+
+/// The newest GE-Proton release (name, size).
+#[tauri::command]
+async fn ge_proton_latest() -> CmdResult<gog_core::ge_proton::Release> {
+    gog_core::ge_proton::latest(&gog_core::http_client()).await.map_err(err)
+}
+
+/// Download the newest GE-Proton. Progress arrives as `proton-progress` events.
+#[tauri::command]
+async fn install_ge_proton(app: AppHandle, state: State<'_, AppState>) -> CmdResult<proton::ProtonVersion> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state.proton_download.lock().unwrap();
+        if slot.is_some() {
+            return Err("already downloading".into());
+        }
+        *slot = Some(cancel.clone());
+    }
+    let result = async {
+        let http = gog_core::http_client();
+        let release = gog_core::ge_proton::latest(&http).await.map_err(err)?;
+        let progress = move |p: Progress| {
+            let _ = app.emit("proton-progress", p);
+        };
+        gog_core::ge_proton::install(&http, &release, progress, cancel).await.map_err(err)
+    }
+    .await;
+    *state.proton_download.lock().unwrap() = None;
+    result
+}
+
+#[tauri::command]
+fn cancel_ge_proton(state: State<'_, AppState>) {
+    if let Some(flag) = state.proton_download.lock().unwrap().as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+async fn remove_proton(name: String) -> CmdResult<()> {
+    gog_core::ge_proton::remove(&name).await.map_err(err)
+}
+
+/// Whether a game can be started: "no-runner" if it needs Proton or Wine
+/// and neither is installed.
+#[tauri::command]
+async fn runner_ready(id: u64) -> CmdResult<()> {
+    let game = find_game(id).await?;
+    match proton::resolve_for_game(&game).await {
+        Err(gog_core::Error::NoRunner) => Err("no-runner".into()),
+        Err(e) => Err(err(e)),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Whether a game is in the app menu / on the desktop.
+#[tauri::command]
+fn game_shortcuts(id: u64) -> gog_core::desktop::Shortcuts {
+    gog_core::desktop::shortcuts(id)
+}
+
+/// Add (or with `on: false`, remove) a game's app-menu or desktop shortcut.
+#[tauri::command]
+async fn set_shortcut(id: u64, place: gog_core::desktop::Place, on: bool) -> CmdResult<()> {
+    if on {
+        let game = find_game(id).await?;
+        gog_core::desktop::add(&game, &play_launcher()?, place).map(|_| ()).map_err(err)
+    } else {
+        gog_core::desktop::remove(id, place).map_err(err)
+    }
 }
 
 /// Open winecfg in the game's prefix.
@@ -809,6 +891,14 @@ fn main() {
             set_default_location,
             missing_games,
             galaxy_imports,
+            proton_versions,
+            ge_proton_latest,
+            install_ge_proton,
+            cancel_ge_proton,
+            remove_proton,
+            runner_ready,
+            game_shortcuts,
+            set_shortcut,
             import_galaxy_games,
             forget_game,
             install_game,
