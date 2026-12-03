@@ -170,7 +170,9 @@ default; the install dialog lets you pick another. Every location is scanned for
 (any folder with a `goggame-*.info`), so games already on a card show up, even ones
 installed on another device. If a card or drive is removed, its games stay listed under
 **Not connected** (and on their covers) instead of disappearing, and come back when it's
-inserted; starting one from Steam says to insert the card. Proton prefixes, and so local
+inserted; starting one from Steam says to insert the card. Locations and game folders are
+compared by where they really are, so on Fedora Atomic systems such as Bazzite, where `/home` is
+a link to `/var/home`, the same folder isn't counted twice. Proton prefixes, and so local
 saves and settings, stay on internal storage. CLI: `galaxy-rs locations [add PATH
 [--default] | remove PATH | default PATH | drives]`, `install ID --dir PATH`.
 

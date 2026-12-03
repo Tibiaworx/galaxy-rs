@@ -44,6 +44,28 @@ pub struct MissingGame {
     pub path: PathBuf,
 }
 
+/// A path with its links resolved, so two spellings of one folder compare
+/// equal (on Fedora Atomic systems such as Bazzite, `/home` is a link to
+/// `/var/home`). Works for paths that don't exist (yet, or any more): the
+/// deepest existing folder is resolved and the rest appended.
+pub fn real_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for base in path.ancestors() {
+        if let Ok(real) = base.canonicalize() {
+            return match path.strip_prefix(base) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path
+}
+
+/// Whether two paths are the same folder.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || real_path(a) == real_path(b)
+}
+
 fn home_default() -> Result<PathBuf> {
     Ok(dirs::home_dir().ok_or(Error::MissingFolder("home"))?.join("Games").join("GOG"))
 }
@@ -66,7 +88,7 @@ pub async fn libraries() -> Result<Vec<Library>> {
     let mounts = mounts();
     let mut paths = vec![default.clone()];
     for p in settings.libraries {
-        if !paths.contains(&p) {
+        if !paths.iter().any(|x| same_path(x, &p)) {
             paths.push(p);
         }
     }
@@ -78,7 +100,7 @@ pub async fn libraries() -> Result<Vec<Library>> {
             // mounted; internal ones are created when first needed.
             let available = if path_on_removable_root(&path) { mount.is_some() } else { true };
             Library {
-                default: path == default,
+                default: same_path(&path, &default),
                 free: free_space(&path),
                 label: mount.map(|m| m.label.clone()).unwrap_or_else(|| "Internal".into()),
                 available,
@@ -97,9 +119,15 @@ fn path_on_removable_root(path: &Path) -> bool {
 /// Add a location (created if needed). Optionally make it the default.
 pub async fn add_library(path: &Path, make_default: bool) -> Result<()> {
     tokio::fs::create_dir_all(path).await?;
-    let path = path.canonicalize()?;
+    // Kept as given (e.g. `/home/…`), compared by where it really is.
+    let path = std::path::absolute(path)?;
     let mut settings = store::load_settings().await?;
-    if !settings.libraries.contains(&path) && settings.install_root.as_ref() != Some(&path) {
+    let default = match &settings.install_root {
+        Some(p) => p.clone(),
+        None => home_default()?,
+    };
+    let known = same_path(&default, &path) || settings.libraries.iter().any(|p| same_path(p, &path));
+    if !known {
         settings.libraries.push(path.clone());
     }
     if make_default {
@@ -114,10 +142,10 @@ fn set_default_in(settings: &mut store::Settings, path: PathBuf) -> Result<()> {
         Some(p) => p,
         None => home_default()?,
     };
-    if old != path && !settings.libraries.contains(&old) {
+    if !same_path(&old, &path) && !settings.libraries.iter().any(|p| same_path(p, &old)) {
         settings.libraries.insert(0, old);
     }
-    settings.libraries.retain(|p| *p != path);
+    settings.libraries.retain(|p| !same_path(p, &path));
     settings.install_root = Some(path);
     Ok(())
 }
@@ -136,10 +164,10 @@ pub async fn remove_library(path: &Path) -> Result<()> {
         Some(p) => p.clone(),
         None => home_default()?,
     };
-    if default == path {
+    if same_path(&default, path) {
         return Err(Error::DefaultLibrary);
     }
-    settings.libraries.retain(|p| p != path);
+    settings.libraries.retain(|p| !same_path(p, path));
     store::save_settings(&settings).await
 }
 
@@ -282,7 +310,8 @@ pub async fn missing_games() -> Result<Vec<MissingGame>> {
         if path.exists() {
             continue;
         }
-        let referenced = manual.contains(&path) || libs.iter().any(|l| path.parent() == Some(l.path.as_path()));
+        let referenced = manual.iter().any(|m| same_path(m, &path))
+            || libs.iter().any(|l| path.parent().is_some_and(|parent| same_path(parent, &l.path)));
         if referenced {
             out.push(MissingGame { id: game.id, name: game.name, path });
         }
@@ -294,7 +323,7 @@ pub async fn missing_games() -> Result<Vec<MissingGame>> {
 /// Stop listing a missing game (it stays wherever it is).
 pub async fn forget(path: &Path) -> Result<()> {
     let mut known = load_known().await?;
-    known.remove(path);
+    known.retain(|p, _| !same_path(p, path));
     store::save_known_games(&known).await?;
     crate::installed::remove_manual_install(path).await
 }
@@ -319,6 +348,21 @@ tmpfs /run/media tmpfs rw 0 0
     #[test]
     fn unescapes_mount_points() {
         assert_eq!(unescape_mount(r"/run/media/a\040b\134c"), r"/run/media/a b\c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compares_paths_through_links() {
+        let root = std::env::temp_dir().join(format!("galaxy-rs-real-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("var/home/me/Games")).unwrap();
+        std::os::unix::fs::symlink(root.join("var/home"), root.join("home")).unwrap();
+        let via_link = root.join("home/me/Games");
+        let real = root.join("var/home/me/Games");
+        assert!(same_path(&via_link, &real));
+        // Folders that don't exist (yet) too.
+        assert!(same_path(&via_link.join("GOG/New Game"), &real.join("GOG/New Game")));
+        assert!(!same_path(&via_link, &root.join("var/home/me/Other")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

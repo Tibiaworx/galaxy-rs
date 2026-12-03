@@ -185,7 +185,7 @@ pub async fn add_manual_install(dir: &Path) -> Result<Option<InstalledGame>> {
         return Ok(None);
     };
     let mut dirs = store::load_manual_installs().await?;
-    if !dirs.iter().any(|d| d == dir) {
+    if !dirs.iter().any(|d| crate::libraries::same_path(d, dir)) {
         dirs.push(dir.to_path_buf());
         store::save_manual_installs(&dirs).await?;
     }
@@ -195,7 +195,7 @@ pub async fn add_manual_install(dir: &Path) -> Result<Option<InstalledGame>> {
 /// Forget a folder added with [`add_manual_install`].
 pub async fn remove_manual_install(dir: &Path) -> Result<()> {
     let mut dirs = store::load_manual_installs().await?;
-    dirs.retain(|d| d != dir);
+    dirs.retain(|d| !crate::libraries::same_path(d, dir));
     store::save_manual_installs(&dirs).await
 }
 
