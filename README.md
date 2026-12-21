@@ -8,6 +8,13 @@ equally well on **Linux** and Windows.
 > GOG's public web APIs the same way other community clients do (Heroic, Minigalaxy,
 > lgogdownloader); it contains no code from the official Galaxy client.
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Owned games library](docs/screenshots/1-library.png) | ![Installed games](docs/screenshots/2-installed.png) |
+| *Owned-games library — covers, sort and search across the whole collection.* | *Installed view — per-game Proton/Wine choice, Play, cloud-save sync and Manage.* |
+
 ## Status
 
 | Feature | State |
@@ -390,4 +397,8 @@ The image is defined in `packaging/appimage/Dockerfile`; Cargo downloads are cac
 
 ## License
 
-GPL-3.0-or-later
+galaxy-rs is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`, as
+declared in `Cargo.toml`) — see the [LICENSE](LICENSE) file for the full text.
+
+Copyright (C) 2026 Tibiaworx. You may use, modify, and distribute this software (including
+commercially), but any distributed derivative work must also be released as open source under the GPL.
